@@ -25,6 +25,8 @@ Mỗi fold train từ đầu, gồm ba phần chạy nối tiếp trong cùng m�
 
 Trên GPU A100, mỗi fold mất 2,9 giờ. Thời gian trên Mac chưa đo; `kiem_tra.py` sẽ ước tính.
 
+Máy Mac ít bộ nhớ (16 đến 24 GB) chỉ dùng để thử mã: làm theo [THU_TREN_MAC_IT_BO_NHO.md](THU_TREN_MAC_IT_BO_NHO.md), không theo các bước dưới đây.
+
 ## Cài đặt
 
 Đặt bốn repo cạnh nhau trong cùng một thư mục. Mở Terminal trong thư mục `vhe-proposed`:
