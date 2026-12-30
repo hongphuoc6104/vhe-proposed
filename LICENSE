@@ -1,0 +1,14 @@
+Virtual H&E GI: proposed model training package
+
+Copyright (c) 2026 the authors of the Virtual H&E GI project.
+All rights reserved.
+
+This code is provided for training by invited collaborators of the project.
+No other use, copying, modification or redistribution is permitted without
+written permission from the authors.
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED. THE AUTHORS ARE NOT LIABLE FOR ANY CLAIM OR DAMAGE ARISING FROM ITS USE.
+
+This license does not cover third-party software or the Kaiko ViT-B/8 weights
+that the package downloads. Those keep their own licenses; see THIRD_PARTY.md.

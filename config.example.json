@@ -1,0 +1,6 @@
+{
+  "data_dir": "../vhe-data",
+  "runs_dir": "./runs",
+  "weights_dir": "./weights",
+  "results_dir": "./results"
+}

@@ -1,0 +1,785 @@
+import contextlib
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from shared import chay_tat_ca, device, device_ops, kiem_tra, tai_du_lieu, tim_du_lieu, train_cli
+from shared.atomic_io import (
+    atomic_torch_save,
+    atomic_write_bytes,
+    atomic_write_json,
+    parse_sha256_sidecar,
+    sha256_bytes,
+    sha256_file,
+    verify_sha256_sidecar,
+    write_sha256_sidecar,
+)
+from shared.config_io import fold_sha256, fold_url, load_config, resolve_dir
+from shared.device_ops import worst_difference
+from shared.dong_goi_ket_qua import bundle_fold_results
+from shared.du_lieu_gia_lap import make_bank
+from shared.env_check import hardware_errors, version_errors
+from shared.goi_du_lieu import read_pack, write_pack
+from shared.kiem_ro_ri_goi import check_fold_bank, check_folds_public
+from shared.manifest import SettingsChangedError, write_or_verify_run_manifest
+
+CPU = torch.device("cpu")
+torch.set_num_threads(2)
+
+
+def _make_fake_crop(seed_val: int, crop: int = 32) -> np.ndarray:
+    rng = np.random.default_rng(seed_val)
+    return rng.integers(0, 256, size=(crop, crop, 3), dtype=np.uint8)
+
+
+def _make_md5(label: str) -> str:
+    return hashlib.md5(label.encode("utf-8")).hexdigest()
+
+
+def _create_synthetic_bank(
+    bank_dir: Path,
+    folds_data: dict,
+    fold: int = 0,
+    crop: int = 32,
+) -> dict[str, Path]:
+    fold_entry = [f for f in folds_data["folds"] if f["fold"] == fold][0]
+    train_pids = sorted(fold_entry["train"])
+    val_pids = sorted(fold_entry["val"])
+    full_dir = bank_dir / "10X_full"
+    full_dir.mkdir(parents=True, exist_ok=True)
+    p10 = folds_data["patients_10x"]
+    train_tho_pid = next(p for p in train_pids if p10[str(p)]["tho_unique_frames"] > 0)
+    train_he_pid = next(p for p in train_pids if p10[str(p)]["he_unique_frames"] > 0)
+    val_tho_pid = val_pids[0]
+    val_he_pid = val_pids[1]
+
+    specs = [
+        ("train", "tho", train_tho_pid, 100),
+        ("train", "he", train_he_pid, 200),
+        ("val", "tho", val_tho_pid, 300),
+        ("val", "he", val_he_pid, 400),
+    ]
+    paths: dict[str, Path] = {}
+    for sp, dom, pid, seed_base in specs:
+        crops = np.stack([_make_fake_crop(seed_base, crop), _make_fake_crop(seed_base + 1, crop)], axis=0)
+        npy_p = full_dir / f"{sp}_{dom}.npy"
+        np.save(str(npy_p), crops)
+        write_sha256_sidecar(npy_p)
+        recs = []
+        for idx in range(crops.shape[0]):
+            cbytes = np.ascontiguousarray(crops[idx]).tobytes()
+            recs.append(
+                {
+                    "patient_id": int(pid),
+                    "image_md5": _make_md5(f"{sp}_{dom}_{idx}"),
+                    "crop_sha256": sha256_bytes(cbytes),
+                }
+            )
+        rec_p = full_dir / f"{sp}_{dom}_records.json"
+        atomic_write_json(rec_p, recs)
+        write_sha256_sidecar(rec_p)
+        paths[f"{sp}_{dom}_npy"] = npy_p
+        paths[f"{sp}_{dom}_rec"] = rec_p
+
+    for sp in ("train", "val"):
+        meta_p = full_dir / f"{sp}_meta.json"
+        atomic_write_json(meta_p, {"split": sp, "he_blur_drop_pct": 10.0, "crop": crop})
+        write_sha256_sidecar(meta_p)
+        paths[f"{sp}_meta"] = meta_p
+    return paths
+
+
+class _RangeServerState:
+    def __init__(self, payload: bytes, drop_first_request_at: int | None = None):
+        self.payload = payload
+        self.drop_first_request_at = drop_first_request_at
+        self.request_count = 0
+        self.seen_ranges: list[str] = []
+
+
+def _start_range_server(state: _RangeServerState):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            state.request_count += 1
+            rng_hdr = self.headers.get("Range")
+            total = len(state.payload)
+            if rng_hdr and rng_hdr.startswith("bytes="):
+                state.seen_ranges.append(rng_hdr)
+                spec = rng_hdr[len("bytes="):].split("-", 1)
+                start = int(spec[0]) if spec[0] else 0
+                end = int(spec[1]) if len(spec) > 1 and spec[1] else total - 1
+                end = min(end, total - 1)
+                if start >= total:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.end_headers()
+                    return
+                body = state.payload[start:end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if state.drop_first_request_at is not None and state.request_count == 1:
+                cut = state.drop_first_request_at
+                self.send_response(200)
+                self.send_header("Content-Length", str(total))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                self.wfile.write(state.payload[:cut])
+                self.wfile.flush()
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Length", str(total))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            self.wfile.write(state.payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}", thread
+
+
+class _FakeAdapter:
+    total = 20
+
+    def __init__(self, broken_resume=False):
+        self.broken_resume = broken_resume
+
+    def get_model_spec(self):
+        return {
+            "package_name": "vhe-fake",
+            "model_family": "fake_family",
+            "precision": "float32",
+            "min_vram_gb_default": 24.0,
+            "min_disk_gb": 1.0,
+        }
+
+    def get_protocol_config(self, fold, grad_ckpt=0):
+        return {"fold": fold, "seed": 2026 + fold, "crop": 384, "lr": 1e-3, "batch_size": 4}
+
+    def preflight_check(self, **kwargs):
+        return {"ok": True, "messages": []}
+
+    def run_training(self, fold, data_dir, run_dir, weights_dir, device_str="auto", stop_after_steps=0):
+        data = np.load(Path(data_dir) / "10X_full" / "train_tho.npy", mmap_mode="r")
+        device.seed_all(2026 + fold, CPU)
+        net = torch.nn.Linear(3, 3)
+        opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+        latest = Path(run_dir) / "latest.pt"
+        step = 0
+        if latest.is_file():
+            state = torch.load(latest, weights_only=False)
+            net.load_state_dict(state["net"])
+            step = state["step"]
+            if not self.broken_resume:
+                opt.load_state_dict(state["opt"])
+                device.set_rng_state(state["rng"], CPU)
+        end = stop_after_steps or self.total
+        for step in range(step + 1, end + 1):
+            crop = data[int(torch.randint(len(data), (1,)))]
+            x = torch.from_numpy(crop[::48, ::48].reshape(-1, 3) / 255.0).float()
+            loss = net(x).square().mean()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        state = {"step": step, "net": net.state_dict(), "opt": opt.state_dict(), "rng": device.rng_state(CPU)}
+        atomic_torch_save(latest, state)
+        (Path(run_dir) / "gen_000010.pt").write_bytes(b"weights")
+        return {
+            "final_step": step,
+            "total_steps": self.total,
+            "sec_per_step": 0.01,
+            "peak_vram_gb": 0.1,
+            "milestone_files": ["gen_000010.pt"],
+            "last_losses": {"g": float(loss)},
+            "completed": step >= self.total,
+        }
+
+    def list_return_artifacts(self, run_dir, include_latest=False):
+        names = ["gen_000010.pt", "config.json", "data/secret.npy", "test_tho.npy"]
+        return [run_dir / n for n in names + (["latest.pt"] if include_latest else [])]
+
+
+GOOD_ENV = {
+    "machine": {
+        "system": "Darwin", "macos": "15.0", "chip": "Apple", "device": "mps", "gpu_name": "Apple", "python": "3.12.1",
+        "ram_gb": 256, "available_ram_gb": 200, "gpu_memory_gb": 190, "free_disk_gb": 500, "torch": "2.14.1",
+    },
+    "packages": {},
+    "version_errors": [],
+    "hardware_errors": [],
+}
+
+
+class _DriveServer(BaseHTTPRequestHandler):
+    payload = b""
+
+    def log_message(self, format, *args):
+        return
+
+    def do_GET(self):
+        page = b'''<html><form id="download-form" action="/download" method="get">
+<input type="hidden" name="id" value="x"><input type="hidden" name="uuid" value="u1"></form></html>'''
+        body = self.payload if "uuid=u1" in self.path else page
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream" if body is self.payload else "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@contextlib.contextmanager
+def _serve(state):
+    server, url, _ = _start_range_server(state)
+    try:
+        yield url
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@contextlib.contextmanager
+def _quiet():
+    with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
+        yield out
+
+
+class TestSharedCore(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        ok, errs, cls.folds_data = check_folds_public(REPO_ROOT / "folds_public.json")
+        assert ok, errs
+        cls.packs = Path(tempfile.mkdtemp())
+        cls.addClassCleanup(shutil.rmtree, cls.packs, ignore_errors=True)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.downloads = self.tmp / "home" / "Downloads"
+        self.downloads.mkdir(parents=True)
+        home = mock.patch.dict(os.environ, {"HOME": str(self.tmp / "home")})
+        home.start()
+        self.addCleanup(home.stop)
+
+    def test_folds_public_schema_and_anonymization(self):
+        ok, errs, data = check_folds_public(REPO_ROOT / "folds_public.json")
+        self.assertTrue(ok, errs)
+        self.assertIsNotNone(data)
+        self.assertNotIn("manifest_path", data)
+        self.assertEqual(data["patient_id_format"], "neutral_int_1_to_43")
+        self.assertEqual(data["n_patients"], 43)
+        self.assertEqual(data["n_folds"], 5)
+        self.assertEqual(set(data["patients_10x"].keys()), {str(i) for i in range(1, 44)})
+        test_union = set()
+        for f in data["folds"]:
+            self.assertEqual(f["train_seed"], 2026 + f["fold"])
+            tr, va, te = set(f["train"]), set(f["val"]), set(f["test"])
+            self.assertEqual(len(va), 5)
+            self.assertFalse(tr & va)
+            self.assertFalse(tr & te)
+            self.assertFalse(va & te)
+            self.assertEqual(tr | va | te, set(range(1, 44)))
+            self.assertFalse(test_union & te)
+            test_union.update(te)
+        self.assertEqual(test_union, set(range(1, 44)))
+
+    def test_atomic_io_and_sidecar(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "sample.bin"
+            atomic_write_bytes(p, b"abc123")
+            sc = write_sha256_sidecar(p)
+            self.assertEqual(parse_sha256_sidecar(sc), sha256_bytes(b"abc123"))
+            ok, _ = verify_sha256_sidecar(p)
+            self.assertTrue(ok)
+            p.write_bytes(b"tampered")
+            ok2, msg2 = verify_sha256_sidecar(p)
+            self.assertFalse(ok2)
+            self.assertIn("SHA-256", msg2)
+
+    def test_config(self):
+        with self.assertRaises(ValueError):
+            fold_url({"fold_urls": {"0": "REPLACE_WITH_LINK"}}, 0)
+        with self.assertRaises(ValueError):
+            fold_url({"fold_urls": {"0": "http://example.com/a"}}, 0)
+        with self.assertRaises(ValueError):
+            fold_sha256({"fold_sha256": {"0": "abc"}}, 0)
+        shared = {resolve_dir("data_dir", None, {}, self.tmp / name) for name in ("vhe-cut", "vhe-gcgan")}
+        self.assertEqual(shared, {(self.tmp / "vhe-data").resolve()})
+
+    def test_drive_links(self):
+        file_id = "A" * 33
+        for url in (
+            f"https://drive.google.com/file/d/{file_id}/view?usp=sharing",
+            f"https://drive.google.com/open?id={file_id}",
+            f"https://drive.google.com/uc?export=download&id={file_id}",
+        ):
+            self.assertIn(f"id={file_id}", tai_du_lieu.direct_url(url))
+        with self.assertRaises(RuntimeError):
+            tai_du_lieu.direct_url(f"https://drive.google.com/drive/folders/{file_id}")
+        self.assertEqual(tai_du_lieu.direct_url("https://example.com/a.tar"), "https://example.com/a.tar")
+
+    def test_drive_confirmation_page(self):
+        _DriveServer.payload = os.urandom(5000)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _DriveServer)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            part = self.tmp / "a.part"
+            tai_du_lieu.download(f"http://127.0.0.1:{server.server_address[1]}/start", part, 10, 2)
+            self.assertEqual(part.read_bytes(), _DriveServer.payload)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def _pack(self, fold=0):
+        bank = self.packs / f"bank_{fold}"
+        name = f"fold_{fold}_trainval.tar"
+        if not (self.packs / name).is_file():
+            make_bank(bank, self.folds_data, fold, counts={"train": 30, "val": 5})
+            write_pack(bank, fold, self.packs / name)
+        out = self.tmp / "packs" / name
+        out.parent.mkdir(exist_ok=True)
+        shutil.copy(self.packs / name, out)
+        return bank, out
+
+    def _sums(self, *tars):
+        return "".join(f"{sha256_file(t)}  {t.name}\n" for t in tars)
+
+    def _prepare(self, *args):
+        with _quiet() as out:
+            code = tai_du_lieu.main(["--data-dir", str(self.tmp / "vhe-data"), *map(str, args)], repo_root=REPO_ROOT)
+        return code, out.getvalue()
+
+    def _snapshot(self, folder):
+        return {p.relative_to(folder): sha256_file(p) for p in folder.rglob("*") if p.is_file()}
+
+    def test_downloaded_tars(self):
+        _, tar0 = self._pack(0)
+        _, tar1 = self._pack(1)
+        folder = self.downloads / "Virtual_HE_GI"
+        folder.mkdir()
+        shutil.copy(tar0, folder / tar0.name)
+        shutil.copy(tar1, self.downloads / "fold_1_trainval (1).tar")
+        (folder / "SHA256SUMS.txt").write_text(self._sums(tar0, tar1), encoding="utf-8")
+        (self.downloads / "fold_2_trainval.tar.crdownload").write_bytes(b"x")
+        before = self._snapshot(self.downloads)
+        code, out = self._prepare()
+        self.assertEqual(code, 1)
+        self.assertIn("fold 2, 3, 4 ", out)
+        self.assertIn("Google", out)
+        self.assertIn("fold_2_trainval.tar.crdownload", out)
+        for fold in (0, 1):
+            self.assertTrue(tai_du_lieu.fold_ready(self.tmp / "vhe-data" / f"fold_{fold}", fold))
+        self.assertEqual(self._snapshot(self.downloads), before)
+        self.assertEqual(self._prepare("--fold", 0)[0], 0)
+
+    def test_split_zips(self):
+        tars = [self._pack(fold)[1] for fold in range(2)]
+        for number, tar in enumerate(tars, 1):
+            with zipfile.ZipFile(self.downloads / f"Virtual_HE_GI-20261230T1-3-00{number}.zip", "w") as zf:
+                zf.write(tar, f"Virtual_HE_GI/{tar.name}")
+                zf.writestr("Virtual_HE_GI/../../evil.txt", "x")
+                if number == 2:
+                    zf.writestr("Virtual_HE_GI/SHA256SUMS.txt", self._sums(*tars))
+        (self.downloads / "Virtual_HE_GI-20261230T1-3-003.zip").write_bytes(b"PK broken")
+        before = self._snapshot(self.downloads)
+        code, out = self._prepare()
+        self.assertEqual(code, 1)
+        self.assertIn("fold 2, 3, 4 ", out)
+        self.assertIn("003.zip", out)
+        names = sorted(p.name for p in (self.tmp / "vhe-data").iterdir() if not p.name.endswith(".lock"))
+        self.assertEqual(names, ["fold_0", "fold_1"])
+        self.assertEqual(self._snapshot(self.downloads), before)
+        self.assertEqual(list(self.tmp.rglob("evil.txt")), [])
+
+    def test_wrong_hash_and_missing_list(self):
+        _, tar = self._pack()
+        code, out = self._prepare("--fold", 0, "--tu", tar)
+        self.assertEqual(code, 1)
+        self.assertIn("SHA256SUMS.txt", out)
+        (tar.parent / "SHA256SUMS.txt").write_text(f"{'0' * 64}  {tar.name}\n", encoding="utf-8")
+        code, out = self._prepare("--fold", 0, "--tu", tar.parent)
+        self.assertEqual(code, 1)
+        self.assertIn("sai SHA-256", out)
+        self.assertTrue(tar.is_file())
+        self.assertFalse((self.tmp / "vhe-data" / "fold_0").exists())
+        (tar.parent / "SHA256SUMS.txt").write_text(self._sums(tar), encoding="utf-8")
+        self.assertEqual(self._prepare("--fold", 0, "--tu", tar)[0], 0)
+
+    def test_google_drive_folder_with_shortcut(self):
+        _, tar = self._pack()
+        drive = self.tmp / "home" / "Library" / "CloudStorage" / "GoogleDrive-x"
+        target = drive / ".shortcut-targets-by-id" / "abc" / "Virtual_HE_GI"
+        target.mkdir(parents=True)
+        shutil.copy(tar, target)
+        (target / "SHA256SUMS.txt").write_text(self._sums(tar), encoding="utf-8")
+        (drive / "My Drive").mkdir()
+        (drive / "My Drive" / "Virtual_HE_GI").symlink_to(target)
+        (target / "loop").symlink_to(drive)
+        self.assertEqual(self._prepare("--fold", 0)[0], 0)
+        self.assertEqual(len(tim_du_lieu.find_archives(self.tmp / "vhe-data").sources), 1)
+
+    def test_four_packages_import_once(self):
+        _, tar = self._pack()
+        shutil.copy(tar, self.downloads)
+        (self.downloads / "SHA256SUMS.txt").write_text(self._sums(tar), encoding="utf-8")
+        code = "import sys; from shared.tai_du_lieu import main; sys.exit(main(sys.argv[1:]))"
+        command = [sys.executable, "-c", code, "--fold", "0", "--data-dir", str(self.tmp / "vhe-data")]
+        jobs = [subprocess.Popen(command, cwd=REPO_ROOT, stdout=subprocess.PIPE, text=True) for _ in range(4)]
+        outputs = [job.communicate()[0] for job in jobs]
+        self.assertEqual([job.returncode for job in jobs], [0] * 4)
+        self.assertEqual(sum("giải nén train_tho" in out for out in outputs), 1)
+
+    def test_pack_is_lossless_and_refuses_damage(self):
+        bank, tar = self._pack()
+        files = read_pack(tar, 0, self.tmp / "out")
+        for rel, digest in files.items():
+            self.assertEqual(digest, sha256_file(bank / rel))
+        with self.assertRaises(ValueError):
+            read_pack(tar, 1, self.tmp / "wrong_fold")
+        for member, kind in (("fold_0/../evil", tarfile.REGTYPE), ("fold_0/10X_full/a", tarfile.SYMTYPE), ("fold_0/10X_test/test_he.npy", tarfile.REGTYPE)):
+            bad = self.tmp / "bad.tar"
+            shutil.copy(tar, bad)
+            with tarfile.open(bad, "a") as tf:
+                info = tarfile.TarInfo(member)
+                info.type = kind
+                tf.addfile(info)
+            with self.assertRaises(ValueError):
+                read_pack(bad, 0, self.tmp / "refused")
+        data = bytearray(tar.read_bytes())
+        data[len(data) // 2] ^= 255
+        (self.tmp / "flip.tar").write_bytes(data)
+        with self.assertRaises((ValueError, OSError)):
+            read_pack(self.tmp / "flip.tar", 0, self.tmp / "flip")
+
+    def test_prepare_fold_resumes_and_is_shared(self):
+        _, tar = self._pack()
+        payload = tar.read_bytes()
+        state = _RangeServerState(payload, drop_first_request_at=len(payload) // 2)
+        data_dir = self.tmp / "vhe-data"
+        with _serve(state) as url, _quiet():
+            cfg = {"fold_urls": {"0": f"{url}/f"}, "fold_sha256": {"0": sha256_file(tar)}}
+            errors = []
+
+            def work():
+                try:
+                    tai_du_lieu.prepare_fold(0, cfg, data_dir, REPO_ROOT)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=work) for _ in range(4)]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+        self.assertEqual(errors, [])
+        self.assertEqual(state.request_count, 2)
+        self.assertTrue(state.seen_ranges[0].startswith("bytes="))
+        self.assertTrue(tai_du_lieu.fold_ready(data_dir / "fold_0", 0))
+        self.assertEqual(sorted(p.name for p in data_dir.iterdir()), [".fold_0.lock", "fold_0"])
+        self.assertEqual(tai_du_lieu.prepare_fold(0, {}, data_dir, REPO_ROOT), data_dir / "fold_0")
+
+    def test_wrong_archive_is_refused(self):
+        with _serve(_RangeServerState(b"not an archive")) as url, _quiet():
+            cfg = {"fold_urls": {"0": url}, "fold_sha256": {"0": "0" * 64}}
+            with self.assertRaises(RuntimeError):
+                tai_du_lieu.prepare_fold(0, cfg, self.tmp / "d", REPO_ROOT)
+        self.assertFalse((self.tmp / "d" / ".fold_0.tar.part").exists())
+        self.assertFalse((self.tmp / "d" / "fold_0").exists())
+
+    def test_manifest(self):
+        base = {
+            "fold": 0, "seed": 2026, "model_family": "demo", "data_sha256": "1", "code_sha256": "2",
+            "protocol_settings": {"lr": 2e-4, "batch_size": 4},
+        }
+        run = self.tmp / "run"
+        self.assertTrue(write_or_verify_run_manifest(run, base)[1])
+        self.assertFalse(write_or_verify_run_manifest(run, base)[1])
+        for change in ({"data_sha256": "9"}, {"seed": 2027}, {"protocol_settings": {"lr": 1e-4, "batch_size": 4}}):
+            with self.assertRaises(SettingsChangedError):
+                write_or_verify_run_manifest(run, {**base, **change})
+        saved, _ = write_or_verify_run_manifest(run, {**base, "code_sha256": "3"})
+        self.assertEqual([s["code_sha256"] for s in saved["sessions"]], ["2", "3"])
+
+    def test_environment_rules(self):
+        spec = {"min_vram_gb_default": 34, "min_disk_gb": 10}
+        mac = {"system": "Darwin", "arch": "arm64", "macos": "15.1", "device": "mps", "gpu_memory_gb": 190, "free_disk_gb": 500}
+        with mock.patch.dict(os.environ, {"PYTORCH_ENABLE_MPS_FALLBACK": "0"}):
+            self.assertEqual(hardware_errors(mac, spec, "14.0"), [])
+            for change in ({"arch": "x86_64"}, {"macos": "13.6"}, {"device": "cpu"}, {"gpu_memory_gb": 20}, {"free_disk_gb": 1}):
+                self.assertEqual(len(hardware_errors({**mac, **change}, spec, "14.0")), 1, change)
+        with mock.patch.dict(os.environ, {"PYTORCH_ENABLE_MPS_FALLBACK": "1"}):
+            self.assertEqual(len(hardware_errors(mac, spec, "14.0")), 1)
+        env = {"python": "3.12", "packages": {"torch": "2.14.1"}}
+        self.assertEqual(version_errors(env, "3.12.9", {"torch": "2.14.1+cu130"}), [])
+        self.assertEqual(len(version_errors(env, "3.13.0", {"torch": None})), 2)
+
+    def test_lock_matches_env_spec(self):
+        env = json.loads((REPO_ROOT / "env_spec.json").read_text(encoding="utf-8"))
+        lines = (REPO_ROOT / "requirements.lock").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(all("==" in line for line in lines))
+        pinned = dict(line.split(" ")[0].lower().split("==") for line in lines)
+        for name, version in env["packages"].items():
+            self.assertEqual(pinned[name.lower()], version)
+
+    def test_nan_is_never_hidden(self):
+        good, bad = torch.ones(3), torch.full((3,), float("nan"))
+        self.assertTrue(np.isnan(worst_difference([good, bad, good], [good, good, good])))
+        with mock.patch.dict(device_ops.OPERATIONS, {"hỏng": lambda x: x * float("nan")}, clear=True):
+            self.assertEqual(len(device_ops.check_operations(CPU)[1]), 2)
+
+    def test_parity_limits(self):
+        base = {"loss": torch.tensor(2.0), "output": torch.ones(8)}
+        cases = [(1e-3, True), (2e-2, True), (0.2, False), (float("nan"), False)]
+        for error, accepted in cases:
+            gpu = {"loss": base["loss"], "output": base["output"] * (1 + error)}
+            adapter = mock.Mock()
+            adapter.parity_tensors = lambda where, _: base if where.type == "cpu" else gpu
+            with _quiet(), contextlib.nullcontext() if accepted else self.assertRaises(RuntimeError):
+                kiem_tra.check_parity(adapter, torch.device("mps"), self.tmp)
+
+    def test_rng_state(self):
+        device.seed_all(5, CPU)
+        state = device.rng_state(CPU)
+        first = (torch.rand(3).tolist(), np.random.rand())
+        device.set_rng_state(state, CPU)
+        self.assertEqual(first, (torch.rand(3).tolist(), np.random.rand()))
+        with self.assertRaises(RuntimeError):
+            device.set_rng_state({**state, "device_type": "mps"}, CPU)
+
+    def _train(self, *extra, adapter=None):
+        dirs = ["--data-dir", str(self.tmp / "vhe-data"), "--runs-dir", str(self.tmp / "runs"), "--weights-dir", str(self.tmp / "w")]
+        with _quiet() as out, mock.patch.object(train_cli, "check_environment", return_value=GOOD_ENV):
+            code = train_cli.main(["--fold", "0", *dirs, *extra], adapter=adapter or _FakeAdapter(), repo_root=REPO_ROOT)
+        return code, out.getvalue()
+
+    def test_train_once_then_skip(self):
+        _, tar = self._pack()
+        fold_dir = self.tmp / "vhe-data" / "fold_0"
+        files = read_pack(tar, 0, fold_dir)
+        atomic_write_json(
+            fold_dir / "fold_0_ready.json",
+            {"files": files, "sizes": {rel: (fold_dir / rel).stat().st_size for rel in files}},
+        )
+        for flag in ("--lr", "--batch-size", "--steps", "--settings-override"):
+            self.assertEqual(self._train(flag, "1")[0], 2)
+        code, out = self._train()
+        self.assertEqual(code, 0, out)
+        done = json.loads((self.tmp / "runs" / "fold_0" / "TRAIN_DONE.json").read_text(encoding="utf-8"))
+        self.assertEqual(done["final_step"], 20)
+        adapter = _FakeAdapter()
+        adapter.run_training = mock.Mock(side_effect=AssertionError)
+        self.assertEqual(self._train(adapter=adapter)[0], 0)
+        (self.tmp / "runs" / "fold_0" / "TRAIN_DONE.json").unlink()
+        for error, code in ((KeyboardInterrupt(), 130), (FloatingPointError("NaN"), 1)):
+            adapter.run_training = mock.Mock(side_effect=error)
+            self.assertEqual(self._train(adapter=adapter)[0], code)
+
+    def test_run_all_stops_and_continues(self):
+        (self.tmp / "train.py").write_text(
+            "import pathlib, sys\n"
+            "fold = sys.argv[sys.argv.index('--fold') + 1]\n"
+            "with open('order.txt', 'a') as f:\n"
+            "    f.write(fold)\n"
+            "sys.exit(7 if fold == '2' and pathlib.Path('fail').exists() else 0)\n",
+            encoding="utf-8",
+        )
+        (self.tmp / "tai_du_lieu.py").write_text(
+            "import pathlib, sys\nsys.exit(int(pathlib.Path('no_data').exists()))\n", encoding="utf-8"
+        )
+        (self.tmp / "no_data").touch()
+        (self.tmp / "fail").touch()
+        with _quiet():
+            self.assertEqual(chay_tat_ca.main([], repo_root=self.tmp), 1)
+            self.assertFalse((self.tmp / "order.txt").exists())
+            (self.tmp / "no_data").unlink()
+            self.assertEqual(chay_tat_ca.main([], repo_root=self.tmp), 7)
+            (self.tmp / "fail").unlink()
+            self.assertEqual(chay_tat_ca.main([], repo_root=self.tmp), 0)
+        self.assertEqual((self.tmp / "order.txt").read_text(), "01201234")
+
+    def test_check_command(self):
+        root = self.tmp / "vhe-fake"
+        root.mkdir()
+        for name in ("env_spec.json", "folds_public.json"):
+            shutil.copy(REPO_ROOT / name, root / name)
+        for broken in (False, True):
+            with _quiet() as out:
+                code = kiem_tra.main(["--gia-lap", "--cho-phep-cpu"], adapter=_FakeAdapter(broken), repo_root=root)
+            report = json.loads((root / "logs" / "kiem_tra.json").read_text(encoding="utf-8"))
+            self.assertEqual((code, report["ok"]), (int(broken), not broken), out.getvalue())
+            self.assertNotIn(str(self.tmp), json.dumps(report))
+        self.assertFalse((root / "runs" / "_kiem_tra").exists())
+
+    def test_kiem_ro_ri_goi_pass_and_injections(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bank_ok = root / "ok"
+            _create_synthetic_bank(bank_ok, self.folds_data, fold=0, crop=32)
+            ok, errs, _ = check_fold_bank(
+                bank_ok, self.folds_data, fold=0, expected_crop=32, allow_partial_patients=True, check_d4=True
+            )
+            self.assertTrue(ok, errs)
+
+            bank_p_ov = root / "p_ov"
+            paths = _create_synthetic_bank(bank_p_ov, self.folds_data, fold=0, crop=32)
+            val_pid = self.folds_data["folds"][0]["val"][0]
+            recs = json.loads(paths["train_tho_rec"].read_text(encoding="utf-8"))
+            recs[0]["patient_id"] = val_pid
+            atomic_write_json(paths["train_tho_rec"], recs)
+            write_sha256_sidecar(paths["train_tho_rec"])
+            ok, errs, _ = check_fold_bank(
+                bank_p_ov, self.folds_data, fold=0, expected_crop=32, allow_partial_patients=True, check_d4=True
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("RÒ RỈ" in e or "không thuộc tập" in e for e in errs))
+
+            bank_te_ov = root / "te_ov"
+            paths = _create_synthetic_bank(bank_te_ov, self.folds_data, fold=0, crop=32)
+            test_pid = self.folds_data["folds"][0]["test"][0]
+            recs = json.loads(paths["train_tho_rec"].read_text(encoding="utf-8"))
+            recs[0]["patient_id"] = test_pid
+            atomic_write_json(paths["train_tho_rec"], recs)
+            write_sha256_sidecar(paths["train_tho_rec"])
+            ok, errs, _ = check_fold_bank(
+                bank_te_ov, self.folds_data, fold=0, expected_crop=32, allow_partial_patients=True, check_d4=True
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("test" in e.lower() for e in errs))
+
+            bank_test_file = root / "test_file"
+            _create_synthetic_bank(bank_test_file, self.folds_data, fold=0, crop=32)
+            (bank_test_file / "10X_test").mkdir(parents=True, exist_ok=True)
+            (bank_test_file / "10X_test" / "test_tho.npy").write_bytes(b"bad")
+            ok, errs, _ = check_fold_bank(
+                bank_test_file, self.folds_data, fold=0, expected_crop=32, allow_partial_patients=True, check_d4=True
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("10X_test" in e for e in errs))
+
+            bank_md5 = root / "md5_ov"
+            paths = _create_synthetic_bank(bank_md5, self.folds_data, fold=0, crop=32)
+            tr_recs = json.loads(paths["train_tho_rec"].read_text(encoding="utf-8"))
+            va_recs = json.loads(paths["val_tho_rec"].read_text(encoding="utf-8"))
+            va_recs[0]["image_md5"] = tr_recs[0]["image_md5"]
+            atomic_write_json(paths["val_tho_rec"], va_recs)
+            write_sha256_sidecar(paths["val_tho_rec"])
+            ok, errs, _ = check_fold_bank(
+                bank_md5, self.folds_data, fold=0, expected_crop=32, allow_partial_patients=True, check_d4=True
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("image_md5" in e for e in errs))
+
+            bank_d4 = root / "d4_ov"
+            paths = _create_synthetic_bank(bank_d4, self.folds_data, fold=0, crop=32)
+            tr_arr = np.load(str(paths["train_tho_npy"]))
+            va_arr = np.load(str(paths["val_tho_npy"])).copy()
+            va_arr[0] = np.rot90(tr_arr[0], 1)
+            np.save(str(paths["val_tho_npy"]), va_arr)
+            write_sha256_sidecar(paths["val_tho_npy"])
+            va_recs = json.loads(paths["val_tho_rec"].read_text(encoding="utf-8"))
+            va_recs[0]["crop_sha256"] = sha256_bytes(np.ascontiguousarray(va_arr[0]).tobytes())
+            atomic_write_json(paths["val_tho_rec"], va_recs)
+            write_sha256_sidecar(paths["val_tho_rec"])
+            ok, errs, _ = check_fold_bank(
+                bank_d4, self.folds_data, fold=0, expected_crop=32, allow_partial_patients=True, check_d4=True
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("D4" in e for e in errs))
+
+            bank_bad_sc = root / "bad_sc"
+            paths = _create_synthetic_bank(bank_bad_sc, self.folds_data, fold=0, crop=32)
+            sc_p = Path(str(paths["train_tho_npy"]) + ".sha256")
+            sc_p.write_text(("f" * 64) + "  train_tho.npy\n", encoding="utf-8")
+            ok, errs, _ = check_fold_bank(
+                bank_bad_sc, self.folds_data, fold=0, expected_crop=32, allow_partial_patients=True, check_d4=True
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("SHA-256" in e for e in errs))
+
+            bank_hex12 = root / "hex12"
+            paths = _create_synthetic_bank(bank_hex12, self.folds_data, fold=0, crop=32)
+            recs = json.loads(paths["train_tho_rec"].read_text(encoding="utf-8"))
+            recs[0]["patient_hash"] = "000000000000"
+            atomic_write_json(paths["train_tho_rec"], recs)
+            write_sha256_sidecar(paths["train_tho_rec"])
+            ok, errs, _ = check_fold_bank(
+                bank_hex12, self.folds_data, fold=0, expected_crop=32, allow_partial_patients=True, check_d4=True
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("patient_hash" in e for e in errs))
+
+    def test_dong_goi_ket_qua_and_exclusions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "runs" / "fold_0"
+            run_dir.mkdir(parents=True)
+            (run_dir / "data").mkdir()
+            (root / "logs").mkdir()
+            (run_dir / "gen_000010.pt").write_bytes(b"weights-demo")
+            (run_dir / "latest.pt").write_bytes(b"latest-demo")
+            (run_dir / "config.json").write_text('{"data_base_url":"secret"}\n', encoding="utf-8")
+            (run_dir / "data" / "secret.npy").write_bytes(b"nope")
+            (run_dir / "test_tho.npy").write_bytes(b"nope")
+            atomic_write_json(run_dir / "run_manifest.json", {"fold": 0})
+            atomic_write_json(run_dir / "TRAIN_DONE.json", {"fold": 0})
+            atomic_write_json(root / "logs" / "kiem_tra.json", {"ok": True})
+
+            res = bundle_fold_results(
+                fold=0,
+                adapter=_FakeAdapter(),
+                repo_root=root,
+                runs_dir=root / "runs",
+                results_dir=root / "results",
+                include_latest=False,
+            )
+            self.assertTrue(res["ok"])
+            ok_sc, _ = verify_sha256_sidecar(res["archive_path"], res["sidecar_path"])
+            self.assertTrue(ok_sc)
+            with tarfile.open(res["archive_path"], "r:gz") as tf:
+                names = set(tf.getnames())
+                self.assertIn("SHA256SUMS.txt", names)
+                self.assertIn("bundle_manifest.json", names)
+                self.assertIn("fold_0/gen_000010.pt", names)
+                self.assertIn("fold_0/run_manifest.json", names)
+                self.assertIn("fold_0/TRAIN_DONE.json", names)
+                self.assertIn("logs/kiem_tra.json", names)
+                self.assertNotIn("fold_0/latest.pt", names)
+                self.assertNotIn("fold_0/config.json", names)
+                self.assertNotIn("fold_0/data/secret.npy", names)
+                self.assertNotIn("fold_0/test_tho.npy", names)
+                sha_lines = tf.extractfile("SHA256SUMS.txt").read().decode("utf-8").strip().splitlines()
+                self.assertEqual(len(sha_lines), res["file_count"])
+                for line in sha_lines:
+                    exp_sha, arc = line.split("  ", 1)
+                    got_sha = sha256_bytes(tf.extractfile(arc).read())
+                    self.assertEqual(got_sha, exp_sha)
+
+
+if __name__ == "__main__":
+    unittest.main()
