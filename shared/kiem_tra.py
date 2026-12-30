@@ -25,6 +25,13 @@ PARITY_NOTICE = 1e-2
 PARITY_LIMIT = 5e-2
 LAYER_LIMIT = 1e-1
 RESUME_LIMIT = 0.5
+MAX_NONDET_BASELINE = 2.5
+POOL_KEYS = ("fake_A_pool", "fake_B_pool", "fake_gc_B_pool", "pools")
+
+
+def _is_pool_image_key(key: str) -> bool:
+    parts = key.split("/")
+    return "images" in parts and any(part in POOL_KEYS for part in parts)
 
 
 def flatten(value: Any, prefix: str = "") -> dict[str, Any]:
@@ -44,23 +51,38 @@ def load_flat(run_dir: Path) -> dict[str, Any]:
     return flatten(torch.load(paths[-1], map_location="cpu", weights_only=False))
 
 
-def compare_resume(middle: dict[str, Any], straight: dict[str, Any], resumed: dict[str, Any]) -> float:
+def resume_ratio(middle: dict[str, Any], straight: dict[str, Any], resumed: dict[str, Any]) -> float:
     if straight.keys() != resumed.keys():
         raise RuntimeError("Checkpoint sau khi chạy tiếp thiếu hoặc thừa thành phần.")
     difference = change = 0.0
     for key, a in straight.items():
         b = resumed[key]
         if isinstance(a, torch.Tensor) and a.is_floating_point():
+            if not (isinstance(b, torch.Tensor) and b.is_floating_point() and a.shape == b.shape):
+                raise RuntimeError(f"Chạy tiếp không khôi phục đúng trạng thái: {key}")
+            if not (bool(torch.isfinite(a).all()) and bool(torch.isfinite(b).all())):
+                raise RuntimeError(f"Checkpoint chứa giá trị không hữu hạn (NaN/Inf): {key}")
+            if _is_pool_image_key(key):
+                continue
             difference += float((a.double() - b.double()).square().sum())
             old = middle.get(key)
-            if isinstance(old, torch.Tensor) and old.shape == a.shape:
+            if isinstance(old, torch.Tensor) and old.is_floating_point() and old.shape == a.shape:
                 change += float((a.double() - old.double()).square().sum())
         elif isinstance(a, (torch.Tensor, np.ndarray)):
-            if not np.array_equal(np.asarray(a), np.asarray(b)):
+            if not isinstance(b, (torch.Tensor, np.ndarray)) or not np.array_equal(np.asarray(a), np.asarray(b)):
                 raise RuntimeError(f"Chạy tiếp không khôi phục đúng trạng thái: {key}")
-    ratio = math.sqrt(difference / max(change, 1e-30))
-    if not ratio <= RESUME_LIMIT:
-        raise RuntimeError(f"Chạy tiếp cho kết quả khác chạy liền: tỉ lệ lệch {ratio:.2f}, cho phép {RESUME_LIMIT}.")
+        elif isinstance(a, int):
+            if type(b) is not type(a) or a != b:
+                raise RuntimeError(f"Chạy tiếp không khôi phục đúng trạng thái: {key}")
+    return math.sqrt(difference / max(change, 1e-30))
+
+
+def compare_resume(
+    middle: dict[str, Any], straight: dict[str, Any], resumed: dict[str, Any], limit: float = RESUME_LIMIT
+) -> float:
+    ratio = resume_ratio(middle, straight, resumed)
+    if not ratio <= limit:
+        raise RuntimeError(f"Chạy tiếp cho kết quả khác chạy liền: tỉ lệ lệch {ratio:.2f}, cho phép {limit:g}.")
     return ratio
 
 
@@ -106,8 +128,21 @@ def trial_training(adapter: Any, fold: int, data_dir: Path, work: Path, weights_
     run("tiep", steps)
     middle = load_flat(work / "tiep")
     run("tiep", 2 * steps)
-    ratio = compare_resume(middle, load_flat(work / "lien"), load_flat(work / "tiep"))
-    return {
+    lien_flat = load_flat(work / "lien")
+    tiep_flat = load_flat(work / "tiep")
+    ratio = resume_ratio(middle, lien_flat, tiep_flat)
+    baseline: float | None = None
+    if not ratio <= RESUME_LIMIT:
+        if device_str == "cpu":
+            raise RuntimeError(f"Chạy tiếp cho kết quả khác chạy liền: tỉ lệ lệch {ratio:.2f}, cho phép {RESUME_LIMIT:g}.")
+        run("lien2", 2 * steps)
+        baseline = resume_ratio(middle, lien_flat, load_flat(work / "lien2"))
+        limit = max(RESUME_LIMIT, 2.0 * baseline)
+        if not (math.isfinite(baseline) and baseline <= MAX_NONDET_BASELINE and ratio <= limit):
+            raise RuntimeError(
+                f"Chạy tiếp cho kết quả khác chạy liền: tỉ lệ lệch {ratio:.2f}, nền thiết bị {baseline:.2f}, cho phép {limit:.2f}."
+            )
+    summary: dict[str, Any] = {
         "steps": 2 * steps,
         "sec_per_step": straight["sec_per_step"],
         "total_steps": straight["total_steps"],
@@ -115,6 +150,9 @@ def trial_training(adapter: Any, fold: int, data_dir: Path, work: Path, weights_
         "resume_difference": ratio,
         "losses": straight["last_losses"],
     }
+    if baseline is not None:
+        summary["nondeterminism_baseline"] = baseline
+    return summary
 
 
 def hours_per_fold(adapter: Any, trial: dict[str, Any], **kwargs: Any) -> float:

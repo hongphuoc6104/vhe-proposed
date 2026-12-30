@@ -842,6 +842,110 @@ class TestSharedCore(unittest.TestCase):
                     got_sha = sha256_bytes(tf.extractfile(arc).read())
                     self.assertEqual(got_sha, exp_sha)
 
+    def test_compare_resume_pool_images_and_strict_checks(self):
+        middle = {
+            "/w": torch.tensor([0.0]),
+            "/fake_A_pool/num_imgs": 1,
+            "/fake_A_pool/images/0": torch.tensor([0.0, 0.0]),
+        }
+        straight = {
+            "/w": torch.tensor([1.0]),
+            "/fake_A_pool/num_imgs": 2,
+            "/fake_A_pool/images/0": torch.tensor([0.1, 0.2]),
+            "/fake_A_pool/images/1": torch.tensor([0.3, 0.4]),
+            "/pools/fake_B_pool/images/0": torch.tensor([0.5, 0.6]),
+        }
+        resumed = {
+            "/w": torch.tensor([1.0]),
+            "/fake_A_pool/num_imgs": 2,
+            "/fake_A_pool/images/0": torch.tensor([9.0, -9.0]),
+            "/fake_A_pool/images/1": torch.tensor([8.0, -8.0]),
+            "/pools/fake_B_pool/images/0": torch.tensor([-7.0, 7.0]),
+        }
+        self.assertEqual(kiem_tra.compare_resume(middle, straight, resumed), 0.0)
+        self.assertEqual(kiem_tra.compare_resume({}, straight, resumed), 0.0)
+
+        missing_slot = {k: v for k, v in resumed.items() if k != "/fake_A_pool/images/1"}
+        with self.assertRaises(RuntimeError):
+            kiem_tra.compare_resume(middle, straight, missing_slot)
+
+        bad_num = {**resumed, "/fake_A_pool/num_imgs": 3}
+        with self.assertRaises(RuntimeError):
+            kiem_tra.compare_resume(middle, straight, bad_num)
+
+        bool_num = {**resumed, "/fake_A_pool/num_imgs": True}
+        straight_one = {**straight, "/fake_A_pool/num_imgs": 1}
+        with self.assertRaises(RuntimeError):
+            kiem_tra.compare_resume(middle, straight_one, bool_num)
+
+        nan_pool = {**resumed, "/fake_A_pool/images/0": torch.tensor([float("nan"), 0.0])}
+        with self.assertRaises(RuntimeError):
+            kiem_tra.compare_resume(middle, straight, nan_pool)
+
+    def test_trial_training_nondeterminism_baseline(self):
+        class _NondetAdapter:
+            def __init__(self, values):
+                self.values = values
+
+            def run_training(self, fold, data_dir, run_dir, weights_dir, device_str="auto", stop_after_steps=0):
+                out = Path(run_dir)
+                out.mkdir(parents=True, exist_ok=True)
+                key = out.name if stop_after_steps == 12 else "middle"
+                atomic_torch_save(out / "latest.pt", {"w": torch.tensor([self.values[key]])})
+                return {
+                    "final_step": stop_after_steps,
+                    "total_steps": 100,
+                    "sec_per_step": 0.1,
+                    "peak_vram_gb": 1.0,
+                    "last_losses": {"g": 0.5},
+                }
+
+        ok_work = self.tmp / "nd_ok"
+        res = kiem_tra.trial_training(
+            _NondetAdapter({"middle": 0.0, "lien": 1.0, "tiep": 1.85, "lien2": 1.8}),
+            0,
+            self.tmp,
+            ok_work,
+            self.tmp,
+            "auto",
+            6,
+        )
+        self.assertAlmostEqual(res["resume_difference"], 0.85, places=6)
+        self.assertAlmostEqual(res["nondeterminism_baseline"], 0.8, places=6)
+
+        with self.assertRaises(RuntimeError):
+            kiem_tra.trial_training(
+                _NondetAdapter({"middle": 0.0, "lien": 1.0, "tiep": 2.7, "lien2": 1.8}),
+                0,
+                self.tmp,
+                self.tmp / "nd_high_ratio",
+                self.tmp,
+                "auto",
+                6,
+            )
+
+        with self.assertRaises(RuntimeError):
+            kiem_tra.trial_training(
+                _NondetAdapter({"middle": 0.0, "lien": 1.0, "tiep": 3.8, "lien2": 3.6}),
+                0,
+                self.tmp,
+                self.tmp / "nd_high_base",
+                self.tmp,
+                "auto",
+                6,
+            )
+
+        with self.assertRaises(RuntimeError):
+            kiem_tra.trial_training(
+                _NondetAdapter({"middle": 0.0, "lien": 1.0, "tiep": 1.85, "lien2": 1.8}),
+                0,
+                self.tmp,
+                self.tmp / "nd_cpu",
+                self.tmp,
+                "cpu",
+                6,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
