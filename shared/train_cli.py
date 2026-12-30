@@ -20,8 +20,7 @@ def load_adapter() -> Any:
     return importlib.import_module("model_pkg.adapter")
 
 
-def environment_or_error(root: Path, spec: dict[str, Any], disk_path: Path, accept_versions: bool) -> dict[str, Any]:
-    env = check_environment(root, spec, disk_path)
+def require_environment(env: dict[str, Any], accept_versions: bool) -> None:
     errors = list(env["hardware_errors"])
     if env["version_errors"] and accept_versions:
         for message in env["version_errors"]:
@@ -31,7 +30,6 @@ def environment_or_error(root: Path, spec: dict[str, Any], disk_path: Path, acce
         errors.append(f"Nếu bắt buộc phải dùng phiên bản khác, thêm {ACCEPT_VERSIONS}; phiên bản thật sẽ được ghi lại.")
     if errors:
         raise RuntimeError("\n".join(errors))
-    return env
 
 
 def is_done(run_dir: Path, manifest: dict[str, Any]) -> bool:
@@ -49,7 +47,8 @@ def train_fold(fold: int, adapter: Any, root: Path, cfg: dict[str, Any], dirs: d
     protocol = adapter.get_protocol_config(fold=fold)
     if (protocol["fold"], protocol["seed"], protocol["crop"]) != (fold, 2026 + fold, 384):
         raise RuntimeError("Thiết lập của mô hình không khớp giao thức đã khóa.")
-    env = environment_or_error(root, spec, dirs["runs_dir"], accept_versions)
+    env = check_environment(root, spec, dirs["runs_dir"])
+    require_environment(env, accept_versions)
     data_dir = prepare_fold(fold, cfg, dirs["data_dir"], root)
     run_dir = dirs["runs_dir"] / f"fold_{fold}"
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -73,8 +72,9 @@ def train_fold(fold: int, adapter: Any, root: Path, cfg: dict[str, Any], dirs: d
                 **{k: env["machine"][k] for k in ("system", "macos", "chip", "device", "gpu_name", "python")},
             },
         }
-        write_or_verify_run_manifest(run_dir, manifest)
-        if is_done(run_dir, manifest):
+        finished = is_done(run_dir, manifest)
+        write_or_verify_run_manifest(run_dir, manifest, finished)
+        if finished:
             print(f"ĐẠT: fold {fold} đã train xong từ trước.")
             return
         pre = adapter.preflight_check(repo_root=root, weights_dir=dirs["weights_dir"], device="auto")

@@ -28,16 +28,26 @@ jobs:
       - run: python -m unittest discover -s tests -v
       - name: Phép tính và mô hình trên GPU Apple của máy ảo
         if: runner.os == 'macOS'
-        continue-on-error: true
         run: |
           python - <<'EOF'
+          import sys
           from pathlib import Path
+          import torch
           from model_pkg import adapter
-          from shared.device import pick_device
-          from shared.device_ops import check_operations
-          device = pick_device(allow_cpu=True)
+          from shared.device import has_mps
+          from shared.device_ops import UNUSED_OPERATIONS, check_operations
+          try:
+              usable = has_mps() and float(torch.ones(8, device="mps").sum()) == 8
+          except RuntimeError as exc:
+              usable = False
+              print(exc)
+          if not usable:
+              print("::warning title=CHƯA KIỂM TRA GPU APPLE::Máy ảo này không dùng được MPS nên bước này KHÔNG chạy phép kiểm tra nào.")
+              sys.exit(0)
+          device = torch.device("mps")
+          print("Thông tin:", check_operations(device, UNUSED_OPERATIONS))
           differences, errors = check_operations(device)
-          print(device, differences, errors, sep="\n")
-          print(adapter.preflight_check(Path("."), Path("weights"), device.type, allow_cpu_test=True))
-          assert not errors
+          preflight = adapter.preflight_check(Path("."), Path("weights"), "auto")
+          print(differences, errors, preflight, sep="\n")
+          assert not errors and preflight["ok"]
           EOF

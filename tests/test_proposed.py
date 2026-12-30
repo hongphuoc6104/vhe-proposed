@@ -18,10 +18,11 @@ sys.path.insert(0, str(ROOT))
 
 from model_pkg import adapter, checkpoint, device_check
 from model_pkg.data import make_loader
+from model_pkg.discriminator import FeatureDiscriminator
 from model_pkg.encoder import check_weight_norm, weight_norm
 from model_pkg.fold_runner import FoldRunner
 from model_pkg.networks import ResnetGenerator
-from model_pkg.part_trainer import PartTrainer
+from model_pkg.part_trainer import TURNS, PartTrainer, turn, turn_back
 from model_pkg.protocol import FROZEN, milestone_names, protocol_config, settings_for_run
 from shared.device import seed_all
 from shared.kiem_tra import compare_resume, flatten
@@ -181,6 +182,32 @@ class TrainingTest(TempCase):
         state = checkpoint.load_latest(self.dir / "damaged", tiny_settings())
         self.assertEqual(state["trainer"]["step"], 1)
 
+    def test_stop_between_rename_and_write_resumes(self):
+        full = self.runner("whole").run()
+        self.runner("cut").run(4)
+        with (
+            mock.patch.object(checkpoint, "atomic_torch_save", side_effect=OSError("power cut")),
+            self.assertRaises(OSError),
+        ):
+            self.runner("cut").run(5)
+        self.assertFalse((self.dir / "cut/latest.pt").exists())
+        self.assertTrue((self.dir / "cut/latest_truoc.pt").is_file())
+        result = self.runner("cut").run()
+        self.assertTrue(result["completed"])
+        self.assertEqual(result["last_losses"], full["last_losses"])
+        a, b = (checkpoint.load_latest(self.dir / d, tiny_settings())["trainer"] for d in ("whole", "cut"))
+        self.assertEqual(compare_resume({}, flatten(a), flatten(b)), 0.0)
+
+    def test_views_are_contiguous(self):
+        x = torch.rand(2, 3, 48, 48)
+        for choice in TURNS:
+            turned = turn(x, choice)
+            self.assertTrue(turned.is_contiguous())
+            self.assertTrue(torch.equal(turn_back(turned, choice), x))
+            self.assertTrue(turn_back(turned, choice).is_contiguous())
+        critic = FeatureDiscriminator(tiny_encoder(), 16, 32, 7)
+        self.assertTrue(critic.native_crop(x).is_contiguous() and critic.random_shift(x).is_contiguous())
+
     def test_only_training_files_opened(self):
         for name in ("test_tho.npy", "test_he.npy", "val_tho.npy", "val_he.npy"):
             (self.bank / name).write_bytes(b"not an array")
@@ -237,6 +264,20 @@ class TrainingTest(TempCase):
             self.assertEqual(first[f"gradient_norms_{part}_G"].numel(), len(list(ResnetGenerator().parameters())))
         for key, value in first.items():
             self.assertTrue(torch.isfinite(value).all() and torch.equal(value, second[key]), key)
+
+    def test_preflight_and_benchmark(self):
+        write_bank(self.dir / "fold/10X_full")
+        with (
+            mock.patch.object(adapter, "load_encoder", lambda *_args, **_kwargs: tiny_encoder()),
+            mock.patch.object(adapter, "protocol_config", lambda *_args: tiny_settings()),
+        ):
+            check = adapter.preflight_check(ROOT, self.dir, device="cpu", allow_cpu_test=True)
+            refused = adapter.preflight_check(ROOT, self.dir, device="cpu")
+            phases = adapter.benchmark_phases(0, self.dir / "fold", self.dir, self.dir, "cpu")
+        self.assertTrue(check["ok"], check["messages"])
+        self.assertFalse(refused["ok"])
+        self.assertEqual([p["name"] for p in phases], [p["name"] for p in FROZEN["parts"]])
+        self.assertTrue(all(p["sec_per_step"] > 0 and p["peak_gb"] > 0 for p in phases))
 
 
 @unittest.skipUnless(ORIGINAL_PATH, "cần VHE_ORIGINAL_PATH trỏ tới mã gốc")

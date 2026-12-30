@@ -73,7 +73,9 @@ def validate_protocol_lock(expected_protocol: dict[str, Any], candidate_settings
     return mismatches
 
 
-def write_or_verify_run_manifest(run_dir: Path | str, manifest: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+def write_or_verify_run_manifest(
+    run_dir: Path | str, manifest: dict[str, Any], finished: bool = False
+) -> tuple[dict[str, Any], bool]:
     path = Path(run_dir) / "run_manifest.json"
     session = {"code_sha256": manifest["code_sha256"], "environment": manifest.get("environment")}
     if not path.exists():
@@ -90,6 +92,13 @@ def write_or_verify_run_manifest(run_dir: Path | str, manifest: dict[str, Any]) 
     if errors:
         raise SettingsChangedError(
             "Không chạy tiếp vì dữ liệu hoặc thiết lập khác với lần chạy trước của fold này: " + " ".join(errors)
+        )
+    if finished:
+        return existing, False
+    if existing["code_sha256"] != manifest["code_sha256"]:
+        raise SettingsChangedError(
+            f"Không chạy tiếp vì mã nguồn đã đổi khi fold {manifest['fold']} đang train dở. Hãy khôi phục mã cũ rồi chạy lại, "
+            f"hoặc chuyển thư mục fold_{manifest['fold']} trong runs đi nơi khác để train lại fold này từ đầu."
         )
     if existing["sessions"][-1] != session:
         existing["sessions"].append(session)

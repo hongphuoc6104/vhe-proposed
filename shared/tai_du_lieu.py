@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 from shared.atomic_io import atomic_write_json, sha256_file
 from shared.config_io import fold_sha256, fold_url, has_url, load_config, resolve_dir
+from shared.env_check import keep_awake
 from shared.goi_du_lieu import read_pack, unpacked_bytes
 from shared.kiem_ro_ri_goi import check_fold_bank, check_folds_public
 from shared.tim_du_lieu import SUMS, Found, Source, find_archives, missing_message
@@ -312,6 +313,7 @@ def main(argv: list[str] | None = None, repo_root: Path | None = None) -> int:
     ap.add_argument("--data-dir")
     args = ap.parse_args(argv)
     root = Path(repo_root or Path(__file__).resolve().parent.parent)
+    awake = keep_awake()
     try:
         cfg = load_config(args.config, root)
         data_dir = resolve_dir("data_dir", args.data_dir, cfg, root)
@@ -323,6 +325,9 @@ def main(argv: list[str] | None = None, repo_root: Path | None = None) -> int:
     except KeyboardInterrupt:
         print("Đã dừng. Chạy lại lệnh này để tiếp tục.", file=sys.stderr)
         return 130
+    finally:
+        if awake is not None:
+            awake.terminate()
     return 0
 
 

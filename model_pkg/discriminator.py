@@ -93,7 +93,8 @@ class FeatureDiscriminator(nn.Module):
             return x
         h, w = x.shape[-2:]
         s = self.shift
-        return F.pad(x, (s, s, s, s), mode="reflect")[..., s + dy : s + dy + h, s + dx : s + dx + w]
+        padded = F.pad(x, (s, s, s, s), mode="reflect")
+        return padded[..., s + dy : s + dy + h, s + dx : s + dx + w].contiguous()
 
     def normalized_view(self, x):
         size = (self.input_size, self.input_size)
@@ -105,7 +106,7 @@ class FeatureDiscriminator(nn.Module):
     def native_crop(self, x):
         y0 = random_int(0, x.shape[-2] - self.input_size)
         x0 = random_int(0, x.shape[-1] - self.input_size)
-        return x[..., y0 : y0 + self.input_size, x0 : x0 + self.input_size]
+        return x[..., y0 : y0 + self.input_size, x0 : x0 + self.input_size].contiguous()
 
     def judge(self, view):
         with torch.set_grad_enabled(view.requires_grad):

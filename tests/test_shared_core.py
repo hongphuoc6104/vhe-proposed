@@ -21,7 +21,7 @@ import torch
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from shared import chay_tat_ca, device, device_ops, kiem_tra, tai_du_lieu, tim_du_lieu, train_cli
+from shared import chay_tat_ca, device, device_ops, dong_goi_ket_qua, kiem_tra, tai_du_lieu, tim_du_lieu, train_cli
 from shared.atomic_io import (
     atomic_torch_save,
     atomic_write_bytes,
@@ -520,11 +520,12 @@ class TestSharedCore(unittest.TestCase):
         run = self.tmp / "run"
         self.assertTrue(write_or_verify_run_manifest(run, base)[1])
         self.assertFalse(write_or_verify_run_manifest(run, base)[1])
-        for change in ({"data_sha256": "9"}, {"seed": 2027}, {"protocol_settings": {"lr": 1e-4, "batch_size": 4}}):
+        for change in ({"data_sha256": "9"}, {"seed": 2027}, {"code_sha256": "3"}, {"protocol_settings": {"lr": 1e-4, "batch_size": 4}}):
             with self.assertRaises(SettingsChangedError):
                 write_or_verify_run_manifest(run, {**base, **change})
-        saved, _ = write_or_verify_run_manifest(run, {**base, "code_sha256": "3"})
-        self.assertEqual([s["code_sha256"] for s in saved["sessions"]], ["2", "3"])
+        self.assertEqual(write_or_verify_run_manifest(run, {**base, "code_sha256": "3"}, finished=True)[0]["code_sha256"], "2")
+        saved, _ = write_or_verify_run_manifest(run, {**base, "environment": {"macos": "26.1"}})
+        self.assertEqual(len(saved["sessions"]), 2)
 
     def test_environment_rules(self):
         spec = {"min_vram_gb_default": 34, "min_disk_gb": 10}
@@ -550,18 +551,54 @@ class TestSharedCore(unittest.TestCase):
     def test_nan_is_never_hidden(self):
         good, bad = torch.ones(3), torch.full((3,), float("nan"))
         self.assertTrue(np.isnan(worst_difference([good, bad, good], [good, good, good])))
-        with mock.patch.dict(device_ops.OPERATIONS, {"hỏng": lambda x: x * float("nan")}, clear=True):
-            self.assertEqual(len(device_ops.check_operations(CPU)[1]), 2)
+        self.assertEqual(len(device_ops.check_operations(CPU, {"hỏng": (lambda x: x * float("nan"), ())})[1]), 1)
+
+    def test_operations_accept_rounding_and_refuse_faults(self):
+        operations = {**device_ops.OPERATIONS, **device_ops.UNUSED_OPERATIONS}
+        self.assertEqual(device_ops.check_operations(CPU, operations)[1], [])
+        exact = {name: device_ops._run(operation, CPU) for name, operation in operations.items()}
+        plain, generator = device_ops._random, torch.Generator().manual_seed(4)
+
+        def rounded(seed, *shape):
+            value = plain(seed, *shape)
+            return value if seed == 3 else value * (1 + 1e-6 * torch.randn(shape, generator=generator))
+
+        with mock.patch.object(device_ops, "_random", rounded):
+            for name, value in exact.items():
+                self.assertGreater(min(float(gradient.norm()) for gradient in value[1:]), 1e-3, name)
+                self.assertLess(worst_difference(device_ops._run(operations[name], CPU), value), 1e-4, name)
+
+        conv = torch.nn.functional.conv2d
+        cases = {
+            "weight gradient": lambda x, w, **k: conv(x, 2 * w.detach() - w, **k),
+            "scale": lambda x, w, **k: conv(x, w, **k) * 1.01,
+        }
+        for label, wrong in cases.items():
+            with self.subTest(label), mock.patch.object(torch.nn.functional, "conv2d", wrong):
+                got = device_ops._run(operations["conv2d"], CPU)
+                self.assertGreater(worst_difference(got, exact["conv2d"]), device_ops.FLOAT32_LIMIT)
 
     def test_parity_limits(self):
-        base = {"loss": torch.tensor(2.0), "output": torch.ones(8)}
-        cases = [(1e-3, True), (2e-2, True), (0.2, False), (float("nan"), False)]
-        for error, accepted in cases:
-            gpu = {"loss": base["loss"], "output": base["output"] * (1 + error)}
-            adapter = mock.Mock()
-            adapter.parity_tensors = lambda where, _: base if where.type == "cpu" else gpu
-            with _quiet(), contextlib.nullcontext() if accepted else self.assertRaises(RuntimeError):
+        nan = float("nan")
+        cases = [
+            ([1.003, 1.003, 1.003], True),
+            ([1.02, 1.0, 1.0], True),
+            ([1.0, 1.0, 5.0], True),
+            ([1.2, 1.2, 1.2], False),
+            ([1.0, 1.3, 1.0], False),
+            ([1.0, 1.0, nan], False),
+        ]
+        norms = torch.tensor([100.0, 2.0, 1e-7])
+        for factors, accepted in cases:
+            results = {"cpu": {"norms": norms, "loss": torch.tensor(2.0)}}
+            results["mps"] = {**results["cpu"], "norms": norms * torch.tensor(factors)}
+            adapter = mock.Mock(parity_tensors=lambda where, _: results[where.type])
+            with self.subTest(factors), _quiet(), contextlib.nullcontext() if accepted else self.assertRaises(RuntimeError):
                 kiem_tra.check_parity(adapter, torch.device("mps"), self.tmp)
+        for broken in (nan, float("inf")):
+            both = {"loss": torch.tensor(broken)}
+            with _quiet(), self.assertRaises(RuntimeError):
+                kiem_tra.check_parity(mock.Mock(parity_tensors=lambda *_: both), torch.device("mps"), self.tmp)
 
     def test_rng_state(self):
         device.seed_all(5, CPU)
@@ -595,6 +632,13 @@ class TestSharedCore(unittest.TestCase):
         adapter = _FakeAdapter()
         adapter.run_training = mock.Mock(side_effect=AssertionError)
         self.assertEqual(self._train(adapter=adapter)[0], 0)
+        with mock.patch.object(train_cli, "compute_code_hash", return_value="new"):
+            self.assertEqual(self._train(adapter=adapter)[0], 0)
+            (self.tmp / "runs" / "fold_0" / "TRAIN_DONE.json").rename(self.tmp / "done.json")
+            code, out = self._train(adapter=adapter)
+            self.assertEqual(code, 1)
+            self.assertIn("mã nguồn đã đổi", out)
+        (self.tmp / "done.json").rename(self.tmp / "runs" / "fold_0" / "TRAIN_DONE.json")
         (self.tmp / "runs" / "fold_0" / "TRAIN_DONE.json").unlink()
         for error, code in ((KeyboardInterrupt(), 130), (FloatingPointError("NaN"), 1)):
             adapter.run_training = mock.Mock(side_effect=error)
@@ -635,6 +679,11 @@ class TestSharedCore(unittest.TestCase):
             self.assertEqual((code, report["ok"]), (int(broken), not broken), out.getvalue())
             self.assertNotIn(str(self.tmp), json.dumps(report))
         self.assertFalse((root / "runs" / "_kiem_tra").exists())
+        no_gpu = {**GOOD_ENV, "hardware_errors": ["không có GPU"]}
+        with _quiet(), mock.patch.object(kiem_tra, "check_environment", return_value=no_gpu):
+            self.assertEqual(kiem_tra.main(["--gia-lap"], adapter=_FakeAdapter(), repo_root=root), 1)
+        report = json.loads((root / "logs" / "kiem_tra.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["environment"], no_gpu)
 
     def test_kiem_ro_ri_goi_pass_and_injections(self):
         with tempfile.TemporaryDirectory() as td:
@@ -747,7 +796,20 @@ class TestSharedCore(unittest.TestCase):
             (run_dir / "data" / "secret.npy").write_bytes(b"nope")
             (run_dir / "test_tho.npy").write_bytes(b"nope")
             atomic_write_json(run_dir / "run_manifest.json", {"fold": 0})
-            atomic_write_json(run_dir / "TRAIN_DONE.json", {"fold": 0})
+            command = ["--fold", "0", "--runs-dir", str(root / "runs"), "--results-dir", str(root / "results")]
+            done = {"fold": 0, "milestone_files": ["gen_000010.pt"]}
+            for record in (None, {"fold": 0}, {**done, "milestone_files": ["gen_000010.pt", "gen_000020.pt"]}):
+                if record:
+                    atomic_write_json(run_dir / "TRAIN_DONE.json", record)
+                with _quiet() as out:
+                    self.assertEqual(dong_goi_ket_qua.main(command, _FakeAdapter(), root), 1)
+                self.assertIn("thiếu", out.getvalue())
+                self.assertFalse((root / "results").exists())
+            with _quiet() as out:
+                self.assertEqual(dong_goi_ket_qua.main([*command, "--chua-xong"], _FakeAdapter(), root), 0)
+            self.assertIn("gen_000020.pt", out.getvalue())
+            self.assertTrue((root / "results" / "vhe-fake_fold0_chua_xong.tar.gz").is_file())
+            atomic_write_json(run_dir / "TRAIN_DONE.json", done)
             atomic_write_json(root / "logs" / "kiem_tra.json", {"ok": True})
 
             res = bundle_fold_results(

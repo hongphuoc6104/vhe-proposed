@@ -43,6 +43,16 @@ def _add_bytes_to_tar(tf: tarfile.TarFile, arcname: str, data: bytes) -> None:
     tf.addfile(info, io.BytesIO(data))
 
 
+def missing_results(run_dir: Path) -> list[str]:
+    done = run_dir / "TRAIN_DONE.json"
+    if not done.is_file():
+        return ["TRAIN_DONE.json (fold chưa train xong)"]
+    names = json.loads(done.read_text(encoding="utf-8")).get("milestone_files")
+    if not names:
+        return ["danh sách trọng số trong TRAIN_DONE.json"]
+    return [name for name in ["run_manifest.json", *names] if not (run_dir / name).is_file()]
+
+
 def bundle_fold_results(
     fold: int,
     adapter: Any,
@@ -50,6 +60,7 @@ def bundle_fold_results(
     runs_dir: Path,
     results_dir: Path,
     include_latest: bool = False,
+    allow_partial: bool = False,
 ) -> dict[str, Any]:
     spec = adapter.get_model_spec()
     pkg_name = str(spec["package_name"])
@@ -58,6 +69,13 @@ def bundle_fold_results(
     logs_dir = (repo_root / "logs").resolve()
     if not run_dir.is_dir():
         raise FileNotFoundError(f"Không tìm thấy thư mục kết quả huấn luyện: {run_dir}")
+
+    missing = missing_results(run_dir)
+    if missing and not allow_partial:
+        raise RuntimeError(
+            f"Fold {fold} chưa đủ kết quả, thiếu: {', '.join(missing)}. Hãy train xong fold này rồi đóng gói lại. "
+            "Nếu nhóm yêu cầu gửi phần đang dở, thêm --chua-xong."
+        )
 
     candidates: list[tuple[Path, str]] = []
     warnings: list[str] = []
@@ -120,6 +138,7 @@ def bundle_fold_results(
         "model_family": model_family,
         "fold": int(fold),
         "include_latest": bool(include_latest),
+        "missing": missing,
         "file_count": len(file_records),
         "files": file_records,
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -127,7 +146,7 @@ def bundle_fold_results(
     manifest_bytes = (json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
     results_dir.mkdir(parents=True, exist_ok=True)
-    archive_name = f"{pkg_name}_fold{fold}_ket_qua.tar.gz"
+    archive_name = f"{pkg_name}_fold{fold}_{'chua_xong' if missing else 'ket_qua'}.tar.gz"
     archive_path = results_dir / archive_name
 
     tmp_path: Path | None = None
@@ -168,6 +187,7 @@ def bundle_fold_results(
         "file_count": len(file_records),
         "size_bytes": size_bytes,
         "warnings": warnings,
+        "missing": missing,
     }
 
 
@@ -182,6 +202,7 @@ def main(
     ap.add_argument("--runs-dir", default=None)
     ap.add_argument("--results-dir", default=None)
     ap.add_argument("--include-latest", action="store_true")
+    ap.add_argument("--chua-xong", action="store_true", help="đóng gói cả khi fold chưa train xong")
     args = ap.parse_args(argv)
 
     root = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parent.parent
@@ -201,11 +222,15 @@ def main(
             runs_dir=runs_dir,
             results_dir=results_dir,
             include_latest=bool(args.include_latest),
+            allow_partial=args.chua_xong,
         )
         for w in res["warnings"]:
             print(f"CẢNH BÁO: {w}")
         size_mb = float(res["size_bytes"]) / (1024.0 * 1024.0)
-        print("ĐÃ ĐÓNG GÓI KẾT QUẢ THÀNH CÔNG")
+        if res["missing"]:
+            print(f"ĐÃ ĐÓNG GÓI PHẦN DỞ DANG CỦA FOLD {args.fold}, CÒN THIẾU: {', '.join(res['missing'])}")
+        else:
+            print("ĐÃ ĐÓNG GÓI KẾT QUẢ THÀNH CÔNG")
         print(f"  Tệp nén : {res['archive_path']}")
         print(f"  Sidecar : {res['sidecar_path']}")
         print(f"  Số tệp  : {res['file_count']} (+ SHA256SUMS.txt, bundle_manifest.json)")

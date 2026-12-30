@@ -13,16 +13,17 @@ import torch
 from shared.atomic_io import atomic_write_json
 from shared.config_io import load_config, resolve_dir
 from shared.device import empty_cache, pick_device
-from shared.device_ops import check_operations, relative_difference
+from shared.device_ops import UNUSED_OPERATIONS, check_operations, layer_difference, relative_difference
 from shared.du_lieu_gia_lap import make_bank
-from shared.env_check import keep_awake
+from shared.env_check import check_environment, keep_awake
 from shared.kiem_ro_ri_goi import check_fold_bank, check_folds_public
 from shared.tai_du_lieu import prepare_fold
-from shared.train_cli import ACCEPT_VERSIONS, environment_or_error, load_adapter
+from shared.train_cli import ACCEPT_VERSIONS, load_adapter, require_environment
 
 FOUR_MODELS_GB = 170
 PARITY_NOTICE = 1e-2
 PARITY_LIMIT = 5e-2
+LAYER_LIMIT = 1e-1
 RESUME_LIMIT = 0.5
 
 
@@ -70,13 +71,22 @@ def check_parity(adapter: Any, device: torch.device, weights_dir: Path) -> dict[
     actual = adapter.parity_tensors(device, weights_dir)
     if expected.keys() != actual.keys():
         raise RuntimeError(f"Mô hình trên {device.type} thiếu giá trị so với CPU.")
-    gaps = {k: relative_difference(actual[k].float().cpu(), v.float().cpu()) for k, v in expected.items()}
-    wrong = [f"{k} lệch {gap:.1e}" for k, gap in gaps.items() if not gap <= PARITY_LIMIT]
+    gaps, wrong = {}, []
+    for name, want in expected.items():
+        got, want = actual[name].float().cpu(), want.float().cpu()
+        checks = [(name, relative_difference(got, want), PARITY_LIMIT)]
+        if want.dim() == 1:
+            checks.append((f"{name} (lớp lệch nhất)", layer_difference(got, want), LAYER_LIMIT))
+        for label, gap, limit in checks:
+            gaps[label] = gap
+            if not gap <= limit:
+                wrong.append(f"{label} lệch {gap:.1e}, cho phép {limit:.0e}")
     if wrong:
-        raise RuntimeError(f"Mô hình trên {device.type} khác CPU (cho phép {PARITY_LIMIT:.0e}): " + "; ".join(wrong[:8]))
+        raise RuntimeError(f"Mô hình trên {device.type} khác CPU: " + "; ".join(wrong[:8]))
     name = max(gaps, key=gaps.get)
-    note = ", hơi cao nhưng chấp nhận được, đã ghi vào báo cáo" if gaps[name] > PARITY_NOTICE else ""
-    print(f"  Mô hình khớp CPU, lệch lớn nhất {gaps[name]:.1e} ở {name}{note}.")
+    print(f"  Mô hình khớp CPU, lệch lớn nhất {gaps[name]:.1e} ở {name}.")
+    if gaps[name] > PARITY_NOTICE:
+        print("  LƯU Ý: độ lệch này trong giới hạn nhưng cao hơn thường thấy. Hãy gửi logs/kiem_tra.json cho nhóm.")
     return gaps
 
 
@@ -127,7 +137,8 @@ def run_checks(args: argparse.Namespace, adapter: Any, root: Path, report: dict[
         spec = {**spec, "min_vram_gb_default": 0}
         device, device_str = torch.device("cpu"), "cpu"
     else:
-        report["environment"] = environment_or_error(root, spec, root, args.accept_versions)
+        report["environment"] = check_environment(root, spec, root)
+        require_environment(report["environment"], args.accept_versions)
         machine = report["environment"]["machine"]
         device, device_str = pick_device(), "auto"
         print(
@@ -135,13 +146,17 @@ def run_checks(args: argparse.Namespace, adapter: Any, root: Path, report: dict[
             f"GPU dùng được {machine['gpu_memory_gb']} GB, đĩa trống {machine['free_disk_gb']} GB, torch {machine['torch']}"
         )
         if machine["gpu_memory_gb"] < FOUR_MODELS_GB:
-            print(f"  CẢNH BÁO: chạy cùng lúc cả bốn mô hình cần khoảng {FOUR_MODELS_GB} GB. Máy này nên chạy ít mô hình hơn mỗi lúc.")
+            print(f"  CẢNH BÁO: cả bốn mô hình cùng lúc cần khoảng {FOUR_MODELS_GB} GB. Máy này phải chạy ít mô hình hơn mỗi lúc.")
 
-    print(f"[2/5] Các phép tính trên {device.type}, float32 và bf16", flush=True)
+    print(f"[2/5] Các phép tính trên {device.type}, float32", flush=True)
     report["operations"], errors = check_operations(device)
     if errors:
         report["operation_errors"] = errors
         raise RuntimeError("Phép tính không đạt. Hãy cập nhật macOS và cài đúng requirements.lock.\n" + "\n".join(errors))
+
+    report["unused_operations"], known = check_operations(device, UNUSED_OPERATIONS)
+    for message in known:
+        print(f"  Thông tin, không phải lỗi, mã train đã tránh phép tính này: {message}")
 
     print("[3/5] Mô hình, so với CPU", flush=True)
     pre = adapter.preflight_check(repo_root=root, weights_dir=weights_dir, device=device_str, allow_cpu_test=args.cho_phep_cpu)
@@ -175,7 +190,9 @@ def run_checks(args: argparse.Namespace, adapter: Any, root: Path, report: dict[
     report["hours_per_fold"], report["hours_five_folds"] = round(hours, 2), round(5 * hours, 2)
     print(f"  {trial['sec_per_step']:.2f} giây/bước, bộ nhớ GPU cao nhất {trial['peak_gpu_gb']:.1f} GB, lệch khi chạy tiếp {trial['resume_difference']:.1e}")
     print(f"  Ước tính: 1 fold {hours:.1f} giờ, 5 fold {5 * hours:.1f} giờ (đo trong điều kiện máy lúc này).")
-    print("  Chạy bốn mô hình cùng lúc thì mỗi mô hình chậm hơn. Muốn biết đúng, chạy lệnh này ở cả bốn gói cùng lúc.")
+    print("  Chạy nhiều mô hình cùng lúc thì mỗi mô hình chậm hơn con số này.")
+    print(f"  Cả bốn mô hình cùng lúc cần khoảng {FOUR_MODELS_GB} GB (ước tính). Hãy cộng bộ nhớ GPU cao nhất của bốn gói;")
+    print("  nếu tổng gần bằng hoặc vượt phần GPU dùng được ở mục 1 thì chạy ít mô hình hơn mỗi lúc.")
 
 
 def clean_text(text: str, root: Path) -> str:

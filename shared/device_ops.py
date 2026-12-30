@@ -4,18 +4,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from shared.device import autocast
-
 FLOAT32_LIMIT = 1e-3
-BF16_LIMIT = 1e-1
+LAYER_FLOOR = 1e-2
 
 
-def _image() -> torch.Tensor:
-    return torch.randn(2, 8, 32, 32, generator=torch.Generator().manual_seed(1))
-
-
-def _weight(*shape: int) -> torch.Tensor:
-    return torch.randn(*shape, generator=torch.Generator().manual_seed(2)) * 0.1
+def _random(seed: int, *shape: int) -> torch.Tensor:
+    return torch.randn(shape, generator=torch.Generator().manual_seed(seed))
 
 
 def _attention(x: torch.Tensor) -> torch.Tensor:
@@ -29,54 +23,72 @@ def _contrast(x: torch.Tensor) -> torch.Tensor:
     return F.cross_entropy(logits, torch.arange(logits.shape[1], device=x.device).repeat(x.shape[0]))
 
 
-OPERATIONS: dict[str, Callable[[torch.Tensor], torch.Tensor]] = {
-    "conv2d": lambda x: F.conv2d(x, _weight(8, 8, 3, 3).to(x.device), padding=1),
-    "conv2d theo nhóm": lambda x: F.conv2d(x, _weight(8, 1, 3, 3).to(x.device), stride=2, groups=8),
-    "conv_transpose2d": lambda x: F.conv_transpose2d(x, _weight(8, 8, 3, 3).to(x.device), stride=2, padding=1, output_padding=1),
-    "reflection pad": lambda x: F.pad(x, (3, 3, 3, 3), mode="reflect"),
-    "replication pad": lambda x: F.pad(x, (1, 2, 1, 2), mode="replicate"),
-    "instance_norm": lambda x: F.instance_norm(x),
-    "batch_norm": lambda x: F.batch_norm(x, None, None, training=True),
-    "bilinear": lambda x: F.interpolate(x, size=(48, 48), mode="bilinear", align_corners=False),
-    "bicubic": lambda x: F.interpolate(x, size=(48, 48), mode="bicubic", align_corners=False),
-    "avg_pool2d": lambda x: F.avg_pool2d(x, 3, 2, 1, count_include_pad=False),
-    "rot90, flip, roll": lambda x: torch.rot90(x, 1, (2, 3)).flip(3).roll(3, 2) * x,
-    "softplus, tanh": lambda x: F.softplus(x) + torch.tanh(x),
-    "attention": _attention,
-    "cross_entropy": _contrast,
+def _cropped(x: torch.Tensor) -> torch.Tensor:
+    return x[:, :, 1:, 1:][:, :, :-1, :-1]
+
+
+Operation = tuple[Callable[..., torch.Tensor], tuple[int, ...]]
+OPERATIONS: dict[str, Operation] = {
+    "conv2d": (lambda x, w: F.conv2d(x, w, padding=1), (8, 8, 3, 3)),
+    "conv2d trên lát cắt liền khối": (lambda x, w: F.conv2d(_cropped(x).contiguous(), w), (8, 8, 3, 3)),
+    "conv2d theo nhóm": (lambda x, w: F.conv2d(x, w, stride=2, groups=8), (8, 1, 3, 3)),
+    "conv_transpose2d": (lambda x, w: F.conv_transpose2d(x, w, stride=2, padding=1, output_padding=1), (8, 8, 3, 3)),
+    "linear": (lambda x, w: F.linear(x, w), (16, 32)),
+    "reflection pad": (lambda x: F.pad(x, (3, 3, 3, 3), mode="reflect"), ()),
+    "replication pad": (lambda x: F.pad(x, (1, 2, 1, 2), mode="replicate"), ()),
+    "instance_norm": (lambda x: F.instance_norm(x), ()),
+    "batch_norm": (lambda x: F.batch_norm(x, None, None, training=True), ()),
+    "bilinear": (lambda x: F.interpolate(x, size=(48, 48), mode="bilinear", align_corners=False), ()),
+    "bicubic": (lambda x: F.interpolate(x, size=(48, 48), mode="bicubic", align_corners=False), ()),
+    "avg_pool2d": (lambda x: F.avg_pool2d(x, 3, 2, 1, count_include_pad=False), ()),
+    "max_pool2d": (lambda x: F.max_pool2d(x, 3, stride=1), ()),
+    "rot90, flip, roll": (lambda x: torch.rot90(x, 1, (2, 3)).flip(3).roll(3, 2) * x, ()),
+    "leaky_relu": (lambda x: F.leaky_relu(x, 0.2), ()),
+    "softplus, tanh": (lambda x: F.softplus(x) + torch.tanh(x), ()),
+    "attention": (_attention, ()),
+    "cross_entropy": (_contrast, ()),
+}
+UNUSED_OPERATIONS: dict[str, Operation] = {
+    "conv2d trên lát cắt không liền khối": (lambda x, w: F.conv2d(_cropped(x), w), (8, 8, 3, 3)),
 }
 
 
-def _run(fn: Callable, device: torch.device, bf16: bool) -> list[torch.Tensor]:
-    x = _image().to(device).requires_grad_(True)
-    with autocast(device, torch.bfloat16, bf16):
-        y = fn(x)
-    y.float().square().mean().backward()
-    return [y.detach().float().cpu(), x.grad.float().cpu()]
+def _run(operation: Operation, device: torch.device) -> list[torch.Tensor]:
+    fn, weight_shape = operation
+    inputs = [_random(1, 2, 8, 32, 32)] + ([_random(2, *weight_shape) * 0.1] if weight_shape else [])
+    leaves = [t.to(device).requires_grad_(True) for t in inputs]
+    y = fn(*leaves)
+    (y * _random(3, *y.shape).to(device)).mean().backward()
+    return [y.detach().cpu(), *(t.grad.cpu() for t in leaves)]
 
 
 def relative_difference(a: torch.Tensor, b: torch.Tensor) -> float:
     return float((a - b).norm() / b.norm().clamp_min(1e-12))
 
 
+def layer_difference(a: torch.Tensor, b: torch.Tensor) -> float:
+    floor = max(LAYER_FLOOR * float(b.abs().max()), 1e-12)
+    return float(((a - b).abs() / b.abs().clamp_min(floor)).max())
+
+
 def worst_difference(actual: list[torch.Tensor], expected: list[torch.Tensor]) -> float:
     return float(np.max([relative_difference(a, b) for a, b in zip(actual, expected, strict=True)]))
 
 
-def check_operations(device: torch.device) -> tuple[dict[str, float], list[str]]:
+def check_operations(
+    device: torch.device, operations: dict[str, Operation] = OPERATIONS
+) -> tuple[dict[str, float], list[str]]:
     differences: dict[str, float] = {}
     errors: list[str] = []
-    for name, fn in OPERATIONS.items():
-        expected = _run(fn, torch.device("cpu"), False)
-        for bf16, limit in ((False, FLOAT32_LIMIT), (True, BF16_LIMIT)):
-            label = f"{name} ({'bf16' if bf16 else 'float32'})"
-            try:
-                actual = _run(fn, device, bf16)
-            except (NotImplementedError, RuntimeError, TypeError) as exc:
-                errors.append(f"{label}: thiết bị không chạy được: {str(exc).splitlines()[0]}")
-                continue
-            worst = worst_difference(actual, expected)
-            differences[label] = worst
-            if not worst <= limit:
-                errors.append(f"{label}: lệch CPU {worst:.1e}, cho phép {limit:.0e}")
+    for name, operation in operations.items():
+        expected = _run(operation, torch.device("cpu"))
+        try:
+            actual = _run(operation, device)
+        except (NotImplementedError, RuntimeError, TypeError) as exc:
+            errors.append(f"{name}: thiết bị không chạy được: {str(exc).splitlines()[0]}")
+            continue
+        worst = worst_difference(actual, expected)
+        differences[name] = worst
+        if not worst <= FLOAT32_LIMIT:
+            errors.append(f"{name}: lệch CPU {worst:.1e}, cho phép {FLOAT32_LIMIT:.0e}")
     return differences, errors

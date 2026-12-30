@@ -15,13 +15,13 @@ TURNS = ((1, False), (2, False), (3, False), (0, True), (1, True), (2, True), (3
 def turn(x, choice):
     k, flip = choice
     x = torch.rot90(x, k, (-2, -1))
-    return torch.flip(x, (-1,)) if flip else x
+    return (torch.flip(x, (-1,)) if flip else x).contiguous()
 
 
 def turn_back(x, choice):
     k, flip = choice
     x = torch.flip(x, (-1,)) if flip else x
-    return torch.rot90(x, -k, (-2, -1))
+    return torch.rot90(x, -k, (-2, -1)).contiguous()
 
 
 def frozen_copy(net):
@@ -69,7 +69,7 @@ class PartTrainer:
             decay = min(decay, (1.0 + self.step_count) / (10.0 + self.step_count))
         update_ema(self.ema, self.G, decay)
         self.step_count += 1
-        return {k: float(v) for k, v in losses.items()}
+        return {k: float(v.detach()) for k, v in losses.items()}
 
     def step_joint(self, tho, he):
         part = self.part
