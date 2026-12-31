@@ -19,6 +19,7 @@
   "shared/env_check.py",
   "shared/find_data.py",
   "shared/leak_check.py",
+  "shared/linear.py",
   "shared/manifest.py",
   "shared/pack_results.py",
   "shared/prepare_data.py",
