@@ -4,6 +4,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from shared.linear import SafeLinear
+
 
 def init_weights(module, gain=0.02):
     for m in module.modules():
@@ -104,7 +106,7 @@ class PatchSampleMLP(nn.Module):
     def __init__(self, in_channels, nc=256):
         super().__init__()
         self.mlps = nn.ModuleList(
-            nn.Sequential(nn.Linear(c, nc), nn.ReLU(True), nn.Linear(nc, nc)) for c in in_channels
+            nn.Sequential(SafeLinear(c, nc), nn.ReLU(True), SafeLinear(nc, nc)) for c in in_channels
         )
         init_weights(self)
 

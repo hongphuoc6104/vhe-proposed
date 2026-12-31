@@ -4,6 +4,8 @@ from pathlib import Path
 import timm
 from safetensors.torch import load_file
 
+from shared.linear import use_safe_linear
+
 REPO = "1aurent/vit_base_patch8_224.kaiko_ai_towards_large_pathology_fms"
 REVISION = "4830a53292a91a14e7c88e79ca1e1551e4e9f2bd"
 FILE_NAME = "model.safetensors"
@@ -42,4 +44,4 @@ def load_encoder(weights_dir, download=True):
     encoder = timm.create_model("vit_base_patch8_224", pretrained=False, num_classes=0)
     encoder.load_state_dict(state, strict=True)
     check_weight_norm(encoder.state_dict())
-    return encoder.eval().requires_grad_(False)
+    return use_safe_linear(encoder).eval().requires_grad_(False)

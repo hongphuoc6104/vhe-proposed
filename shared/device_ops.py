@@ -34,6 +34,7 @@ OPERATIONS: dict[str, Operation] = {
     "conv2d_grouped": (lambda x, w: F.conv2d(x, w, stride=2, groups=8), (8, 1, 3, 3)),
     "conv_transpose2d": (lambda x, w: F.conv_transpose2d(x, w, stride=2, padding=1, output_padding=1), (8, 8, 3, 3)),
     "linear": (lambda x, w: F.linear(x, w), (16, 32)),
+    "linear_then_bias": (lambda x, w: F.linear(x, w) + w[:, 0], (16, 32)),
     "reflection_pad": (lambda x: F.pad(x, (3, 3, 3, 3), mode="reflect"), ()),
     "replication_pad": (lambda x: F.pad(x, (1, 2, 1, 2), mode="replicate"), ()),
     "instance_norm": (lambda x: F.instance_norm(x), ()),
@@ -49,6 +50,7 @@ OPERATIONS: dict[str, Operation] = {
     "cross_entropy": (_contrast, ()),
 }
 UNUSED_OPERATIONS: dict[str, Operation] = {
+    "linear_fused_bias": (lambda x, w: F.linear(x, w, w[:, 0].contiguous()), (16, 32)),
     "conv2d_noncontiguous_slice": (lambda x, w: F.conv2d(_cropped(x), w), (8, 8, 3, 3)),
 }
 

@@ -21,6 +21,7 @@ import torch
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+from shared.linear import SafeLinear, use_safe_linear
 from shared import (
     data_pack,
     device,
@@ -684,6 +685,14 @@ class TestSharedCore(unittest.TestCase):
         good, bad = torch.ones(3), torch.full((3,), float("nan"))
         self.assertTrue(np.isnan(worst_difference([good, bad, good], [good, good, good])))
         self.assertEqual(len(device_ops.check_operations(CPU, {"bad_op": (lambda x: x * float("nan"), ())})[1]), 1)
+
+    def test_safe_linear_equals_linear(self):
+        plain = torch.nn.Linear(16, 32)
+        safe = use_safe_linear(torch.nn.Sequential(torch.nn.Linear(16, 32)))
+        safe[0].load_state_dict(plain.state_dict())
+        x = torch.randn(4, 16)
+        self.assertIsInstance(safe[0], SafeLinear)
+        self.assertTrue(torch.allclose(safe(x), plain(x), atol=1e-6))
 
     def test_operations_accept_rounding_and_refuse_faults(self):
         operations = {**device_ops.OPERATIONS, **device_ops.UNUSED_OPERATIONS}
