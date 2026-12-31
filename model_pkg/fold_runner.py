@@ -46,10 +46,10 @@ class StopRequest:
         if self.signum is not None:
             raise KeyboardInterrupt
         self.signum = signum
-        print("Đã nhận lệnh dừng: lưu checkpoint sau bước hiện tại...", flush=True)
+        print("Stop requested: saving checkpoint after current step...", flush=True)
 
     def leave(self):
-        print("Đã lưu. Chạy lại đúng lệnh cũ để train tiếp.", flush=True)
+        print("Saved. Rerun the same command to resume.", flush=True)
         if self.signum == signal.SIGTERM:
             raise SystemExit(143)
         raise KeyboardInterrupt
@@ -96,7 +96,7 @@ class FoldRunner:
         if saved is not None:
             done = sum(p["steps"] for p in self.parts[: saved["part"]]) + saved["trainer"]["step"]
             self.losses = saved["losses"]
-            print(f"Chạy tiếp từ bước {done}/{total}.", flush=True)
+            print(f"Resuming from step {done}/{total}.", flush=True)
         trim_log(self.run_dir / "log.jsonl", done)
         with StopRequest() as stop:
             for index, part in enumerate(self.parts):
@@ -121,7 +121,7 @@ class FoldRunner:
         trainer = self.make_trainer(index)
         if state is not None:
             trainer.restore(state)
-        print(f"{part['name']}: bước {trainer.step_count} đến {end}/{part['steps']}.", flush=True)
+        print(f"{part['name']}: step {trainer.step_count} to {end}/{part['steps']}.", flush=True)
         loader = make_loader(
             self.bank, self.settings, part["batch_size"], trainer.step_count, end, self.device
         )
@@ -136,7 +136,7 @@ class FoldRunner:
                     stop_non_finite(self.run_dir, part["name"], n, str(losses))
                 self.losses = losses
                 if n % 50 == 0 or n == end:
-                    self.write_log(log, part["name"], offset + n, timer, n % 250 == 0 or n == end)
+                    self.write_log(log, part["name"], offset + n, timer, n % 500 == 0 or n == end)
                 export = n in part["export_steps"]
                 due = n % SAVE_EVERY_STEPS == 0 or time.monotonic() - last_save >= SAVE_EVERY_SECONDS
                 if export or due or n == end or stop.signum is not None:
@@ -164,7 +164,7 @@ class FoldRunner:
         name = self.parts[index]["name"]
         state = trainer.state()
         if not all_finite({k: v for k, v in state.items() if k != "rng"}):
-            stop_non_finite(self.run_dir, name, trainer.step_count, "trọng số hoặc bộ tối ưu")
+            stop_non_finite(self.run_dir, name, trainer.step_count, "weights or optimizer state")
         if export:
             save_generator(self.run_dir / name / f"gen_{trainer.step_count:06d}.pt", trainer)
         save_latest(
@@ -174,7 +174,7 @@ class FoldRunner:
     def result(self, done, total):
         names = [n for n in milestone_names(self.settings) if (self.run_dir / n).is_file()]
         if done == total and len(names) != len(milestone_names(self.settings)):
-            raise RuntimeError("Đã đủ số bước nhưng thiếu tệp mạng sinh đã xuất.")
+            raise RuntimeError("Reached total steps but exported generator files are missing.")
         return {
             "completed": done == total,
             "final_step": done,

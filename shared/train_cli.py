@@ -11,9 +11,9 @@ from shared.atomic_io import atomic_write_json
 from shared.config_io import load_config, resolve_dir
 from shared.env_check import check_environment, keep_awake
 from shared.manifest import compute_code_hash, compute_data_hash, write_or_verify_run_manifest
-from shared.tai_du_lieu import prepare_fold
+from shared.prepare_data import prepare_fold
 
-ACCEPT_VERSIONS = "--chap-nhan-phien-ban"
+ACCEPT_VERSIONS = "--allow-version-mismatch"
 
 
 def load_adapter() -> Any:
@@ -24,10 +24,10 @@ def require_environment(env: dict[str, Any], accept_versions: bool) -> None:
     errors = list(env["hardware_errors"])
     if env["version_errors"] and accept_versions:
         for message in env["version_errors"]:
-            print(f"CẢNH BÁO: {message}")
+            print(f"WARNING: {message}")
     elif env["version_errors"]:
         errors += env["version_errors"]
-        errors.append(f"Nếu bắt buộc phải dùng phiên bản khác, thêm {ACCEPT_VERSIONS}; phiên bản thật sẽ được ghi lại.")
+        errors.append(f"Pass {ACCEPT_VERSIONS} only if running with alternate package versions is required.")
     if errors:
         raise RuntimeError("\n".join(errors))
 
@@ -46,7 +46,7 @@ def train_fold(fold: int, adapter: Any, root: Path, cfg: dict[str, Any], dirs: d
     spec = adapter.get_model_spec()
     protocol = adapter.get_protocol_config(fold=fold)
     if (protocol["fold"], protocol["seed"], protocol["crop"]) != (fold, 2026 + fold, 384):
-        raise RuntimeError("Thiết lập của mô hình không khớp giao thức đã khóa.")
+        raise RuntimeError("Model protocol settings do not match the frozen specification.")
     env = check_environment(root, spec, dirs["runs_dir"])
     require_environment(env, accept_versions)
     data_dir = prepare_fold(fold, cfg, dirs["data_dir"], root)
@@ -57,7 +57,7 @@ def train_fold(fold: int, adapter: Any, root: Path, cfg: dict[str, Any], dirs: d
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise RuntimeError(f"Fold {fold} đang được train ở một cửa sổ khác.") from exc
+            raise RuntimeError(f"Fold {fold} is already being trained by another process.") from exc
         manifest = {
             "package_name": spec["package_name"],
             "model_family": spec["model_family"],
@@ -75,18 +75,18 @@ def train_fold(fold: int, adapter: Any, root: Path, cfg: dict[str, Any], dirs: d
         finished = is_done(run_dir, manifest)
         write_or_verify_run_manifest(run_dir, manifest, finished)
         if finished:
-            print(f"ĐẠT: fold {fold} đã train xong từ trước.")
+            print(f"SKIP: fold {fold} already completed.")
             return
         pre = adapter.preflight_check(repo_root=root, weights_dir=dirs["weights_dir"], device="auto")
         for message in pre["messages"]:
             print(message)
         if not pre["ok"]:
-            raise RuntimeError("Kiểm tra mô hình không đạt, chưa train.")
+            raise RuntimeError("Model preflight check failed; training aborted.")
         result = adapter.run_training(
             fold=fold, data_dir=data_dir, run_dir=run_dir, weights_dir=dirs["weights_dir"], device_str="auto"
         )
         if not result["completed"]:
-            raise RuntimeError(f"Fold {fold} dừng sớm ở bước {result['final_step']}.")
+            raise RuntimeError(f"Fold {fold} stopped early at step {result['final_step']}.")
         keys = ("final_step", "total_steps", "sec_per_step", "peak_vram_gb", "milestone_files", "last_losses")
         atomic_write_json(
             run_dir / "TRAIN_DONE.json",
@@ -96,11 +96,11 @@ def train_fold(fold: int, adapter: Any, root: Path, cfg: dict[str, Any], dirs: d
                 "completed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             },
         )
-    print(f"HOÀN TẤT: fold {fold}, {result['final_step']}/{result['total_steps']} bước.")
+    print(f"DONE: fold {fold} ({result['final_step']}/{result['total_steps']} steps).")
 
 
 def main(argv: list[str] | None = None, adapter: Any = None, repo_root: Path | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Train một fold; chạy lại cùng lệnh để tiếp tục.", allow_abbrev=False)
+    ap = argparse.ArgumentParser(description="Train one fold; re-run the same command to resume.", allow_abbrev=False)
     ap.add_argument("--fold", type=int, required=True, choices=range(5))
     ap.add_argument("--config")
     for name in ("data", "runs", "weights"):
@@ -108,7 +108,7 @@ def main(argv: list[str] | None = None, adapter: Any = None, repo_root: Path | N
     ap.add_argument(ACCEPT_VERSIONS, action="store_true", dest="accept_versions")
     args, unknown = ap.parse_known_args(argv)
     if unknown:
-        print(f"LỖI: không nhận tùy chọn {unknown[0]}. Thiết lập train đã khóa.", file=sys.stderr)
+        print(f"ERROR: unsupported option {unknown[0]}. Training protocol is frozen.", file=sys.stderr)
         return 2
     root = Path(repo_root or Path(__file__).resolve().parent.parent)
     awake = keep_awake()
@@ -117,10 +117,10 @@ def main(argv: list[str] | None = None, adapter: Any = None, repo_root: Path | N
         dirs = {n: resolve_dir(n, getattr(args, n), cfg, root) for n in ("data_dir", "runs_dir", "weights_dir")}
         train_fold(args.fold, adapter or load_adapter(), root, cfg, dirs, args.accept_versions)
     except KeyboardInterrupt:
-        print("ĐÃ DỪNG theo yêu cầu. Chạy lại cùng lệnh để tiếp tục.", file=sys.stderr)
+        print("Stopped by user. Re-run the same command to resume.", file=sys.stderr)
         return 130
     except (OSError, ValueError, RuntimeError, ArithmeticError) as exc:
-        print(f"LỖI fold {args.fold}: {exc}", file=sys.stderr)
+        print(f"ERROR fold {args.fold}: {exc}", file=sys.stderr)
         return 1
     finally:
         if awake is not None:

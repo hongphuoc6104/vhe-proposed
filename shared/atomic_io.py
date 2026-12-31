@@ -107,7 +107,7 @@ def write_sha256_sidecar(path: Path | str, digest: str | None = None) -> Path:
     if digest is None:
         digest = sha256_file(target)
     if not isinstance(digest, str) or not HEX64_RE.match(digest):
-        raise ValueError(f"Mã SHA-256 không hợp lệ cho {target.name}: {digest!r}")
+        raise ValueError(f"Invalid SHA-256 digest for {target.name}: {digest!r}")
     sidecar = target.parent / f"{target.name}.sha256"
     atomic_write_text(sidecar, f"{digest.lower()}  {target.name}\n")
     return sidecar
@@ -133,17 +133,14 @@ def verify_sha256_sidecar(
 ) -> tuple[bool, str]:
     target = Path(path)
     if not target.is_file():
-        return False, f"Thiếu tệp dữ liệu: {target.name}"
+        return False, f"Missing data file: {target.name}"
     sidecar = Path(sidecar_path) if sidecar_path is not None else target.parent / f"{target.name}.sha256"
     if not sidecar.is_file():
-        return False, f"Thiếu tệp kiểm tra SHA-256: {sidecar.name}"
+        return False, f"Missing SHA-256 sidecar: {sidecar.name}"
     expected = parse_sha256_sidecar(sidecar)
     if expected is None:
-        return False, f"Tệp SHA-256 không hợp lệ: {sidecar.name}"
+        return False, f"Invalid SHA-256 sidecar: {sidecar.name}"
     actual = sha256_file(target).lower()
     if actual != expected:
-        return (
-            False,
-            f"Sai lệch SHA-256 của {target.name}: mong đợi {expected}, thực tế {actual}",
-        )
-    return True, f"SHA-256 hợp lệ: {target.name}"
+        return False, f"SHA-256 mismatch for {target.name}: expected {expected}, got {actual}"
+    return True, f"SHA-256 OK: {target.name}"

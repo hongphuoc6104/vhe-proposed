@@ -25,7 +25,7 @@ from model_pkg.networks import ResnetGenerator
 from model_pkg.part_trainer import TURNS, PartTrainer, turn, turn_back
 from model_pkg.protocol import FROZEN, milestone_names, protocol_config, settings_for_run
 from shared.device import seed_all
-from shared.kiem_tra import compare_resume, flatten
+from shared.verify_env import compare_resume, flatten
 
 CPU = torch.device("cpu")
 ORIGINAL_PATH = os.environ.get("VHE_ORIGINAL_PATH", "")
@@ -117,7 +117,6 @@ class TrainingTest(TempCase):
         self.assertEqual(a["rng"]["python"], b["rng"]["python"])
         self.assertTrue(torch.equal(a["rng"]["torch"], b["rng"]["torch"]))
         self.assertEqual(compare_resume({}, flatten(a), flatten(b)), 0.0)
-        print(f"\nresume, largest difference: {worst}")
         self.assertEqual(worst, 0.0)
         steps = [json.loads(x)["step"] for x in (self.dir / "resumed/log.jsonl").read_text().splitlines()]
         self.assertEqual(steps, sorted(set(steps)))
@@ -191,7 +190,7 @@ class TrainingTest(TempCase):
         ):
             self.runner("cut").run(5)
         self.assertFalse((self.dir / "cut/latest.pt").exists())
-        self.assertTrue((self.dir / "cut/latest_truoc.pt").is_file())
+        self.assertTrue((self.dir / "cut/latest_prev.pt").is_file())
         result = self.runner("cut").run()
         self.assertTrue(result["completed"])
         self.assertEqual(result["last_losses"], full["last_losses"])
@@ -280,7 +279,7 @@ class TrainingTest(TempCase):
         self.assertTrue(all(p["sec_per_step"] > 0 and p["peak_gb"] > 0 for p in phases))
 
 
-@unittest.skipUnless(ORIGINAL_PATH, "cần VHE_ORIGINAL_PATH trỏ tới mã gốc")
+@unittest.skipUnless(ORIGINAL_PATH, "VHE_ORIGINAL_PATH not set")
 class OriginalTrainerTest(TempCase):
     STEPS = 4
 
@@ -354,8 +353,6 @@ class OriginalTrainerTest(TempCase):
             }
             rounding = largest_difference(old.G.state_dict(), shaken.G.state_dict())
             moved = largest_difference(first, new.G.state_dict())
-            print(f"\n{part['name']}: loss difference by step {loss_by_step}; weights {difference}; "
-                  f"original against itself with 1e-7 noise {rounding}; weights moved {moved}; losses {sorted(values)}")
             self.assertLess(loss_by_step[0], 5e-6)
             self.assertLess(max(difference.values()), 1e-4)
             self.assertLess(difference["G"], 0.01 * moved)

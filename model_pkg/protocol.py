@@ -75,9 +75,9 @@ TEST_ONLY_KEYS = ("batch_size", "crop", "part_steps")
 
 def protocol_config(fold, grad_ckpt=0):
     if isinstance(fold, bool) or not isinstance(fold, int) or not 0 <= fold <= 4:
-        raise ValueError(f"Fold phải là số nguyên 0..4, nhận {fold!r}.")
+        raise ValueError(f"Fold must be an integer in 0..4, got {fold!r}.")
     if grad_ckpt not in (0, False, None):
-        raise ValueError("Từ chối chạy: gói này không hỗ trợ --grad-ckpt 1.")
+        raise ValueError("Refused: this package does not support --grad-ckpt 1.")
     return {"fold": fold, "seed": 2026 + fold, "grad_ckpt": 0, **deepcopy(FROZEN)}
 
 
@@ -86,10 +86,10 @@ def settings_for_run(fold, grad_ckpt, device_type, test_overrides):
     if not test_overrides:
         return settings
     if device_type != "cpu":
-        raise ValueError("Từ chối chạy: thiết lập đã đóng băng; test_overrides chỉ dùng cho kiểm thử trên CPU.")
+        raise ValueError("Refused: protocol is frozen; test_overrides is allowed on CPU only.")
     bad = sorted(set(test_overrides) - set(TEST_ONLY_KEYS))
     if bad:
-        raise ValueError(f"Từ chối chạy: không được thay đổi thiết lập {bad}.")
+        raise ValueError(f"Refused: cannot override frozen settings {bad}.")
     settings["test_only"] = True
     settings["crop"] = test_overrides.get("crop", settings["crop"])
     for part in settings["parts"]:
@@ -118,5 +118,5 @@ def difference(expected, got, prefix=""):
     if isinstance(expected, list) and isinstance(got, list) and len(expected) == len(got):
         return [d for i, pair in enumerate(zip(expected, got)) for d in difference(*pair, f"{prefix}{i}.")]
     if expected != got:
-        return [f"{prefix.rstrip('.')}: cần {expected!r}, nhận {got!r}"]
+        return [f"{prefix.rstrip('.')}: expected {expected!r}, got {got!r}"]
     return []

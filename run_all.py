@@ -1,4 +1,4 @@
-from shared.dong_goi_ket_qua import main
+from shared.run_all import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

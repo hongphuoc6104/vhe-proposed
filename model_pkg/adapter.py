@@ -45,7 +45,7 @@ def resolve_device(device_str):
         return pick_device(allow_cpu=False)
     wanted = torch.device(device_str)
     if wanted.type != "cpu" and pick_device(allow_cpu=False).type != wanted.type:
-        raise RuntimeError(f"Máy không có thiết bị {wanted.type}.")
+        raise RuntimeError(f"Device {wanted.type} is unavailable on this machine.")
     return wanted
 
 
@@ -74,18 +74,18 @@ def preflight_check(
         protocol_config(0, grad_ckpt)
         dev = resolve_device(device)
         if dev.type == "cpu" and not allow_cpu_test:
-            raise RuntimeError("Không train bằng CPU.")
+            raise RuntimeError("CPU training is not allowed.")
         if dev.type == "mps" and mps_fallback_enabled():
             raise RuntimeError(
-                "Biến PYTORCH_ENABLE_MPS_FALLBACK đang bật. Hãy chạy: unset PYTORCH_ENABLE_MPS_FALLBACK"
+                "PYTORCH_ENABLE_MPS_FALLBACK is set. Run: unset PYTORCH_ENABLE_MPS_FALLBACK"
             )
         count = sum(p.numel() for p in ResnetGenerator().parameters())
         if count != G_PARAMS:
-            raise RuntimeError(f"Mạng sinh có {count} tham số, cần {G_PARAMS}.")
+            raise RuntimeError(f"Generator has {count} parameters, expected {G_PARAMS}.")
         encoder = load_encoder(weights_dir, download=not skip_kaiko_download)
-        messages.append(f"Trọng số Kaiko đúng (chuẩn L2 {WEIGHT_NORM}).")
+        messages.append(f"Kaiko weights verified (L2 norm {WEIGHT_NORM}).")
     except Exception as exc:
-        return {"ok": False, "messages": [*messages, f"LỖI: {exc}"]}
+        return {"ok": False, "messages": [*messages, f"ERROR: {exc}"]}
     return {"ok": True, "messages": messages, "device": dev.type}
 
 

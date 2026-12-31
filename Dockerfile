@@ -4,4 +4,4 @@ WORKDIR /workspace
 COPY requirements.lock .
 RUN pip install --no-cache-dir -r requirements.lock
 COPY . .
-CMD ["python", "kiem_tra.py", "--gia-lap"]
+CMD ["python", "verify_env.py", "--synthetic"]

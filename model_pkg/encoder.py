@@ -23,8 +23,8 @@ def weights_file(weights_dir, download=True):
         return hf_hub_download(REPO, FILE_NAME, revision=REVISION, cache_dir=cache, local_files_only=not download)
     except Exception as exc:
         raise RuntimeError(
-            "Không lấy được trọng số Kaiko ViT-B/8 (khoảng 343 MB, từ huggingface.co). "
-            f"Kiểm tra mạng rồi chạy lại; không train bằng trọng số ngẫu nhiên. Chi tiết: {exc}"
+            "Failed to download Kaiko ViT-B/8 weights (~343 MB from huggingface.co). "
+            f"Check network access and retry; refusing random weights. Details: {exc}"
         ) from exc
 
 
@@ -32,8 +32,8 @@ def check_weight_norm(state):
     norm = weight_norm(state)
     if not abs(norm - WEIGHT_NORM) <= TOLERANCE:
         raise RuntimeError(
-            f"Trọng số Kaiko không đúng: chuẩn L2 {norm:.6f}, cần {WEIGHT_NORM}. "
-            "Xóa thư mục weights/kaiko rồi chạy lại."
+            f"Kaiko weight mismatch: L2 norm {norm:.6f}, expected {WEIGHT_NORM}. "
+            "Delete weights/kaiko and retry."
         )
 
 

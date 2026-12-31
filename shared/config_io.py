@@ -18,7 +18,7 @@ def find_config(config_path: Path | str | None, repo_root: Path) -> Path | None:
     if config_path:
         path = Path(config_path)
         if not path.is_file():
-            raise FileNotFoundError(f"Không tìm thấy tệp cấu hình '{path}'.")
+            raise FileNotFoundError(f"Config file not found: '{path}'.")
         return path
     for path in (repo_root / "config.json", repo_root / SHARED_DIR / "config.json"):
         if path.is_file():
@@ -33,9 +33,9 @@ def load_config(config_path: Path | str | None, repo_root: Path) -> dict[str, An
     try:
         cfg = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise ValueError(f"Tệp cấu hình '{path.name}' không phải JSON hợp lệ: {exc}") from exc
+        raise ValueError(f"Config file '{path.name}' is not valid JSON: {exc}") from exc
     if not isinstance(cfg, dict):
-        raise ValueError(f"Tệp cấu hình '{path.name}' phải là đối tượng JSON.")
+        raise ValueError(f"Config file '{path.name}' must be a JSON object.")
     return cfg
 
 
@@ -54,14 +54,14 @@ def _entry(cfg: dict[str, Any], key: str, fold: int) -> str:
     table = cfg.get(key)
     value = table.get(str(fold)) if isinstance(table, dict) else None
     if not isinstance(value, str) or not value.strip() or "REPLACE_WITH_" in value:
-        raise ValueError(f"Chưa có '{key}' cho fold {fold} trong config.json.")
+        raise ValueError(f"Missing '{key}' for fold {fold} in config.json.")
     return value.strip()
 
 
 def fold_sha256(cfg: dict[str, Any], fold: int) -> str:
     value = _entry(cfg, "fold_sha256", fold).lower()
     if not HEX64_RE.match(value):
-        raise ValueError(f"Mã SHA-256 của fold {fold} trong config.json phải có 64 ký tự hex.")
+        raise ValueError(f"SHA-256 digest for fold {fold} in config.json must be 64 hex characters.")
     return value
 
 
@@ -70,5 +70,5 @@ def fold_url(cfg: dict[str, Any], fold: int) -> str:
     parsed = urlparse(url)
     local = parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost")
     if not parsed.hostname or (parsed.scheme != "https" and not local):
-        raise ValueError(f"Địa chỉ tải của fold {fold} phải bắt đầu bằng https://.")
+        raise ValueError(f"Download URL for fold {fold} must start with https://.")
     return url

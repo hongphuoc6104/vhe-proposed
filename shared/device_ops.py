@@ -30,26 +30,26 @@ def _cropped(x: torch.Tensor) -> torch.Tensor:
 Operation = tuple[Callable[..., torch.Tensor], tuple[int, ...]]
 OPERATIONS: dict[str, Operation] = {
     "conv2d": (lambda x, w: F.conv2d(x, w, padding=1), (8, 8, 3, 3)),
-    "conv2d trên lát cắt liền khối": (lambda x, w: F.conv2d(_cropped(x).contiguous(), w), (8, 8, 3, 3)),
-    "conv2d theo nhóm": (lambda x, w: F.conv2d(x, w, stride=2, groups=8), (8, 1, 3, 3)),
+    "conv2d_contiguous_slice": (lambda x, w: F.conv2d(_cropped(x).contiguous(), w), (8, 8, 3, 3)),
+    "conv2d_grouped": (lambda x, w: F.conv2d(x, w, stride=2, groups=8), (8, 1, 3, 3)),
     "conv_transpose2d": (lambda x, w: F.conv_transpose2d(x, w, stride=2, padding=1, output_padding=1), (8, 8, 3, 3)),
     "linear": (lambda x, w: F.linear(x, w), (16, 32)),
-    "reflection pad": (lambda x: F.pad(x, (3, 3, 3, 3), mode="reflect"), ()),
-    "replication pad": (lambda x: F.pad(x, (1, 2, 1, 2), mode="replicate"), ()),
+    "reflection_pad": (lambda x: F.pad(x, (3, 3, 3, 3), mode="reflect"), ()),
+    "replication_pad": (lambda x: F.pad(x, (1, 2, 1, 2), mode="replicate"), ()),
     "instance_norm": (lambda x: F.instance_norm(x), ()),
     "batch_norm": (lambda x: F.batch_norm(x, None, None, training=True), ()),
     "bilinear": (lambda x: F.interpolate(x, size=(48, 48), mode="bilinear", align_corners=False), ()),
     "bicubic": (lambda x: F.interpolate(x, size=(48, 48), mode="bicubic", align_corners=False), ()),
     "avg_pool2d": (lambda x: F.avg_pool2d(x, 3, 2, 1, count_include_pad=False), ()),
     "max_pool2d": (lambda x: F.max_pool2d(x, 3, stride=1), ()),
-    "rot90, flip, roll": (lambda x: torch.rot90(x, 1, (2, 3)).flip(3).roll(3, 2) * x, ()),
+    "rot90_flip_roll": (lambda x: torch.rot90(x, 1, (2, 3)).flip(3).roll(3, 2) * x, ()),
     "leaky_relu": (lambda x: F.leaky_relu(x, 0.2), ()),
-    "softplus, tanh": (lambda x: F.softplus(x) + torch.tanh(x), ()),
+    "softplus_tanh": (lambda x: F.softplus(x) + torch.tanh(x), ()),
     "attention": (_attention, ()),
     "cross_entropy": (_contrast, ()),
 }
 UNUSED_OPERATIONS: dict[str, Operation] = {
-    "conv2d trên lát cắt không liền khối": (lambda x, w: F.conv2d(_cropped(x), w), (8, 8, 3, 3)),
+    "conv2d_noncontiguous_slice": (lambda x, w: F.conv2d(_cropped(x), w), (8, 8, 3, 3)),
 }
 
 
@@ -85,10 +85,10 @@ def check_operations(
         try:
             actual = _run(operation, device)
         except (NotImplementedError, RuntimeError, TypeError) as exc:
-            errors.append(f"{name}: thiết bị không chạy được: {str(exc).splitlines()[0]}")
+            errors.append(f"{name}: failed on device: {str(exc).splitlines()[0]}")
             continue
         worst = worst_difference(actual, expected)
         differences[name] = worst
         if not worst <= FLOAT32_LIMIT:
-            errors.append(f"{name}: lệch CPU {worst:.1e}, cho phép {FLOAT32_LIMIT:.0e}")
+            errors.append(f"{name}: CPU diff {worst:.1e}, limit {FLOAT32_LIMIT:.0e}")
     return differences, errors

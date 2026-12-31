@@ -141,7 +141,7 @@ class Discriminator(nn.Module):
         missing, unexpected = self.load_state_dict(state, strict=False)
         missing = [k for k in missing if not k.startswith("feature.encoder.")]
         if missing or unexpected:
-            raise RuntimeError(f"Checkpoint mạng phân biệt không khớp: thiếu {missing}, thừa {unexpected}.")
+            raise RuntimeError(f"Discriminator checkpoint mismatch: missing {missing}, unexpected {unexpected}.")
 
     def forward(self, x):
         return self.patch(x) + self.feature(x)

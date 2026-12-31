@@ -53,21 +53,19 @@ def _diff_values(expected: Any, candidate: Any, prefix: str, out: list[str]) -> 
         for key in all_keys:
             path = f"{prefix}.{key}" if prefix else str(key)
             if key not in expected:
-                out.append(f"Phát hiện khóa lạ '{path}'={candidate[key]!r} không có trong giao thức đóng băng.")
+                out.append(f"Unexpected key '{path}'={candidate[key]!r} not present in frozen protocol.")
             elif key not in candidate:
-                out.append(f"Thiếu khóa bắt buộc '{path}' (mong đợi {expected[key]!r}).")
+                out.append(f"Missing required key '{path}' (expected {expected[key]!r}).")
             else:
                 _diff_values(expected[key], candidate[key], path, out)
         return
     if not _strict_equal(expected, candidate):
-        out.append(
-            f"Thiết lập '{prefix}' khác giá trị đóng băng: mong đợi {expected!r}, nhận {candidate!r}."
-        )
+        out.append(f"Setting '{prefix}' differs from frozen value: expected {expected!r}, got {candidate!r}.")
 
 
 def validate_protocol_lock(expected_protocol: dict[str, Any], candidate_settings: dict[str, Any]) -> list[str]:
     if not isinstance(expected_protocol, dict) or not isinstance(candidate_settings, dict):
-        return ["Cấu hình giao thức phải là đối tượng JSON."]
+        return ["Protocol configuration must be a JSON object."]
     mismatches: list[str] = []
     _diff_values(expected_protocol, candidate_settings, "", mismatches)
     return mismatches
@@ -84,21 +82,21 @@ def write_or_verify_run_manifest(
         return created, True
     existing = json.loads(path.read_text(encoding="utf-8"))
     errors = [
-        f"'{key}' đã đổi so với lần chạy trước."
+        f"'{key}' changed compared to the previous run."
         for key in IMMUTABLE_TOP_KEYS
         if not _strict_equal(existing.get(key), manifest[key])
     ]
     errors += validate_protocol_lock(existing.get("protocol_settings", {}), manifest["protocol_settings"])
     if errors:
         raise SettingsChangedError(
-            "Không chạy tiếp vì dữ liệu hoặc thiết lập khác với lần chạy trước của fold này: " + " ".join(errors)
+            "Cannot resume because data or settings changed from the previous run: " + " ".join(errors)
         )
     if finished:
         return existing, False
     if existing["code_sha256"] != manifest["code_sha256"]:
         raise SettingsChangedError(
-            f"Không chạy tiếp vì mã nguồn đã đổi khi fold {manifest['fold']} đang train dở. Hãy khôi phục mã cũ rồi chạy lại, "
-            f"hoặc chuyển thư mục fold_{manifest['fold']} trong runs đi nơi khác để train lại fold này từ đầu."
+            f"Cannot resume because source code changed while fold {manifest['fold']} was in progress. "
+            f"Restore the previous code or move runs/fold_{manifest['fold']} aside to restart from scratch."
         )
     if existing["sessions"][-1] != session:
         existing["sessions"].append(session)

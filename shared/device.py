@@ -25,7 +25,7 @@ def pick_device(allow_cpu=False):
     if allow_cpu:
         return torch.device("cpu")
     raise RuntimeError(
-        "Không tìm thấy GPU (CUDA hoặc Apple MPS). Trên máy Mac: dùng Python bản arm64, không chạy qua Rosetta."
+        "No GPU found (CUDA or Apple MPS). On Mac, use native arm64 Python rather than Rosetta."
     )
 
 
@@ -67,7 +67,7 @@ def set_rng_state(state, device):
     kind = _kind(device)
     if state["device_type"] != kind:
         raise RuntimeError(
-            "Checkpoint được lưu trên thiết bị %s nhưng đang chạy trên %s: không tiếp tục giữa chừng trên loại thiết bị khác."
+            "Checkpoint was saved on device %s but current device is %s; cannot resume across device types."
             % (state["device_type"], kind)
         )
     random.setstate(_as_tuple(state["python"]))

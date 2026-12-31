@@ -19,8 +19,10 @@ from PIL import Image
 from shared.atomic_io import sha256_bytes, sha256_file, write_sha256_sidecar
 
 FORMAT = "vhe-fold-pack-1"
+TEST_FORMAT = "vhe-test-pack-1"
 CROP = 384
 ARRAYS = ("train_tho", "train_he", "val_tho", "val_he")
+TEST_ARRAYS = ("test_tho", "test_he")
 REQUIRED_SMALL = (
     "10X_full/train_tho_records.json",
     "10X_full/train_he_records.json",
@@ -32,6 +34,13 @@ REQUIRED_SMALL = (
 OPTIONAL_SMALL = (
     "10X_full/train_he_is_native.npy",
     "10X_full/val_he_is_native.npy",
+)
+TEST_REQUIRED_SMALL = (
+    "10X_test/test_tho_records.json",
+    "10X_test/test_he_records.json",
+    "10X_test/test_meta.json",
+    "10X_test/test_patient_ids.json",
+    "10X_test/test_he_is_native.npy",
 )
 RECORD_KEYS = {"patient_id", "image_md5", "crop_sha256"}
 MAX_SMALL_BYTES = 256 * 1024 * 1024
@@ -59,10 +68,10 @@ def encode_crop(crop: np.ndarray) -> bytes:
 def decode_crop(data: bytes, crop: int = CROP) -> bytes:
     with Image.open(io.BytesIO(data), formats=("WEBP",)) as im:
         if im.size != (crop, crop) or im.mode != "RGB":
-            raise ValueError(f"Mảnh ảnh sai kích thước hoặc kiểu màu: {im.size}, {im.mode}")
+            raise ValueError(f"Crop has invalid size or mode: {im.size}, {im.mode}")
         raw = im.tobytes()
     if len(raw) != crop * crop * 3:
-        raise ValueError("Mảnh ảnh giải nén sai số byte.")
+        raise ValueError("Decoded crop has unexpected byte length.")
     return raw
 
 
@@ -80,18 +89,35 @@ def _workers(workers: int) -> int:
     return int(workers) if int(workers) > 0 else max(1, min(8, (os.cpu_count() or 2) - 1))
 
 
-def _check_records(path: Path, n: int) -> None:
-    recs = json.loads(path.read_text(encoding="utf-8"))
+def _check_records_obj(recs: Any, n: int, label: str) -> list[dict[str, Any]]:
     if not isinstance(recs, list) or len(recs) != n:
-        raise ValueError(f"{path.name}: số bản ghi khác số mảnh ({n}).")
+        raise ValueError(f"{label}: record count does not match array length ({n}).")
     for i, rec in enumerate(recs):
         if not isinstance(rec, dict) or not RECORD_KEYS <= set(rec):
-            raise ValueError(f"{path.name}[{i}]: thiếu khóa bắt buộc.")
+            raise ValueError(f"{label}[{i}]: missing required keys.")
+        if "patient_hash" in rec:
+            raise ValueError(f"{label}[{i}]: forbidden key 'patient_hash'.")
         if type(rec["patient_id"]) is not int or not 1 <= rec["patient_id"] <= 43:
-            raise ValueError(f"{path.name}[{i}]: patient_id phải là số nguyên 1..43.")
+            raise ValueError(f"{label}[{i}]: patient_id must be an integer in 1..43.")
+        if not HEX64_RE.match(str(rec["crop_sha256"]).lower()):
+            raise ValueError(f"{label}[{i}]: invalid crop_sha256.")
         for key, value in rec.items():
             if key not in RECORD_KEYS and not (value is None or isinstance(value, (bool, int, float))):
-                raise ValueError(f"{path.name}[{i}]: khóa '{key}' không phải số nên không được đưa vào gói.")
+                raise ValueError(f"{label}[{i}]: key '{key}' is not numeric and cannot be packed.")
+    return recs
+
+
+def _check_records(path: Path, n: int) -> list[dict[str, Any]]:
+    return _check_records_obj(json.loads(path.read_text(encoding="utf-8")), n, path.name)
+
+
+def _check_test_patient_ids(data: Any) -> None:
+    if not isinstance(data, dict) or set(data.keys()) != {"tho", "he"}:
+        raise ValueError("test_patient_ids.json must contain exactly 'tho' and 'he' lists.")
+    for dom in ("tho", "he"):
+        vals = data[dom]
+        if not isinstance(vals, list) or not all(type(v) is int and 1 <= v <= 43 for v in vals):
+            raise ValueError(f"test_patient_ids.json['{dom}'] must contain only integers in 1..43.")
 
 
 def write_pack(bank_dir: Path | str, fold: int, out_tar: Path | str, workers: int = 2) -> dict[str, Any]:
@@ -102,18 +128,18 @@ def write_pack(bank_dir: Path | str, fold: int, out_tar: Path | str, workers: in
     prefix = f"fold_{int(fold)}/"
     for rel in REQUIRED_SMALL:
         if not (bank / rel).is_file():
-            raise FileNotFoundError(f"Thiếu tệp bắt buộc: {rel}")
+            raise FileNotFoundError(f"Missing required file: {rel}")
         index["files"][rel] = sha256_file(bank / rel)
     for rel in OPTIONAL_SMALL:
         if (bank / rel).is_file():
             index["files"][rel] = sha256_file(bank / rel)
-    work = Path(tempfile.mkdtemp(prefix=".dong_goi_", dir=str(out.parent)))
+    work = Path(tempfile.mkdtemp(prefix=".pack_", dir=str(out.parent)))
     try:
         with ThreadPoolExecutor(_workers(workers)) as pool:
             for name in ARRAYS:
                 arr = np.load(str(bank / "10X_full" / f"{name}.npy"), mmap_mode="r")
                 if arr.dtype != np.uint8 or arr.ndim != 4 or arr.shape[1:] != (CROP, CROP, 3) or len(arr) == 0:
-                    raise ValueError(f"{name}.npy sai kích thước hoặc kiểu: {arr.shape}, {arr.dtype}")
+                    raise ValueError(f"{name}.npy has invalid shape or dtype: {arr.shape}, {arr.dtype}")
                 n = int(arr.shape[0])
                 _check_records(bank / "10X_full" / f"{name}_records.json", n)
                 digest = hashlib.sha256(npy_header(n))
@@ -124,7 +150,7 @@ def write_pack(bank_dir: Path | str, fold: int, out_tar: Path | str, workers: in
                     data = encode_crop(raw)
                     raw_bytes = raw.tobytes()
                     if decode_crop(data) != raw_bytes:
-                        raise ValueError(f"Nén không bảo toàn điểm ảnh tại mảnh {i}.")
+                        raise ValueError(f"Lossless encoding verification failed at crop {i}.")
                     return raw_bytes, data
 
                 with open(work / f"{name}.webps", "wb") as f:
@@ -133,7 +159,7 @@ def write_pack(bank_dir: Path | str, fold: int, out_tar: Path | str, workers: in
                         f.write(data)
                         sizes.append(len(data))
                 index["arrays"][name] = {"n": n, "sizes": sizes, "npy_sha256": digest.hexdigest()}
-        tmp = work / "goi.tar"
+        tmp = work / "pack.tar"
         with tarfile.open(str(tmp), "w", format=tarfile.USTAR_FORMAT) as tf:
             def add(arcname: str, fileobj: Any, size: int) -> None:
                 info = tarfile.TarInfo(prefix + arcname)
@@ -155,50 +181,76 @@ def write_pack(bank_dir: Path | str, fold: int, out_tar: Path | str, workers: in
     return {"archive": str(out), "sha256": sha256_file(out), "bytes": out.stat().st_size}
 
 
-def _open_index(tf: tarfile.TarFile, fold: int) -> tuple[dict[str, Any], dict[str, tarfile.TarInfo]]:
-    prefix = f"fold_{int(fold)}/"
-    allowed = {"pack.json", *REQUIRED_SMALL, *OPTIONAL_SMALL, *(f"10X_full/{a}.webps" for a in ARRAYS)}
+def _open_index_generic(
+    tf: tarfile.TarFile,
+    fold: int,
+    prefix: str,
+    subdir: str,
+    fmt: str,
+    arrays: tuple[str, ...],
+    required_small: tuple[str, ...],
+    optional_small: tuple[str, ...] = (),
+) -> tuple[dict[str, Any], dict[str, tarfile.TarInfo]]:
+    allowed = {"pack.json", *required_small, *optional_small, *(f"{subdir}/{a}.webps" for a in arrays)}
     members: dict[str, tarfile.TarInfo] = {}
     for m in tf:
-        if m.isdir() and m.name.rstrip("/") in (prefix.rstrip("/"), prefix + "10X_full"):
+        if m.isdir() and m.name.rstrip("/") in (prefix.rstrip("/"), f"{prefix}{subdir}"):
             continue
         if not m.isreg():
-            raise ValueError("Gói dữ liệu chứa liên kết hoặc tệp đặc biệt, bị từ chối.")
+            raise ValueError("Archive contains a symlink or special file and was rejected.")
         rel = m.name[len(prefix):] if m.name.startswith(prefix) else ""
         if rel not in allowed or rel in members:
-            raise ValueError(f"Gói dữ liệu chứa thành phần không được phép hoặc sai fold: {m.name!r}")
+            raise ValueError(f"Archive contains a disallowed member or wrong fold: {m.name!r}")
         if not rel.endswith(".webps") and m.size > MAX_SMALL_BYTES:
-            raise ValueError(f"Thành phần quá lớn trong gói dữ liệu: {rel}")
+            raise ValueError(f"Metadata member exceeds size limit: {rel}")
         members[rel] = m
-    missing = [r for r in allowed if r not in members and r not in OPTIONAL_SMALL]
+    missing = [r for r in allowed if r not in members and r not in optional_small]
     if missing:
-        raise ValueError(f"Gói dữ liệu thiếu: {', '.join(sorted(missing))}")
+        raise ValueError(f"Archive is missing required members: {', '.join(sorted(missing))}")
     index = json.loads(tf.extractfile(members["pack.json"]).read().decode("utf-8"))
-    if index.get("format") != FORMAT or index.get("fold") != int(fold) or index.get("crop") != CROP:
-        raise ValueError("pack.json sai định dạng, sai fold hoặc sai kích thước mảnh.")
-    if set(index.get("arrays", {})) != set(ARRAYS):
-        raise ValueError("pack.json thiếu mảng dữ liệu.")
-    small = set(members) - {"pack.json"} - {f"10X_full/{a}.webps" for a in ARRAYS}
+    if index.get("format") != fmt or index.get("fold") != int(fold) or index.get("crop") != CROP:
+        raise ValueError("pack.json has invalid format, fold, or crop size.")
+    if set(index.get("arrays", {})) != set(arrays):
+        raise ValueError("pack.json is missing expected arrays.")
+    small = set(members) - {"pack.json"} - {f"{subdir}/{a}.webps" for a in arrays}
     if set(index.get("files", {})) != small:
-        raise ValueError("Danh sách tệp trong pack.json khác nội dung gói.")
-    for name in ARRAYS:
+        raise ValueError("pack.json file list does not match archive contents.")
+    for name in arrays:
         info = index["arrays"][name]
         n, sizes = info["n"], info["sizes"]
         if type(n) is not int or not 0 < n <= MAX_CROPS or len(sizes) != n:
-            raise ValueError(f"pack.json: số mảnh không hợp lệ ở {name}.")
+            raise ValueError(f"pack.json: invalid crop count for {name}.")
         if any(type(s) is not int or not 0 < s <= MAX_WEBP_BYTES for s in sizes):
-            raise ValueError(f"pack.json: kích thước mảnh không hợp lệ ở {name}.")
-        if sum(sizes) != members[f"10X_full/{name}.webps"].size:
-            raise ValueError(f"pack.json: tổng kích thước không khớp ở {name}.")
+            raise ValueError(f"pack.json: invalid crop byte size for {name}.")
+        if sum(sizes) != members[f"{subdir}/{name}.webps"].size:
+            raise ValueError(f"pack.json: total byte size mismatch for {name}.")
         if not HEX64_RE.match(str(info["npy_sha256"])):
-            raise ValueError(f"pack.json: mã SHA-256 không hợp lệ ở {name}.")
+            raise ValueError(f"pack.json: invalid SHA-256 digest for {name}.")
     return index, members
+
+
+def _open_index(tf: tarfile.TarFile, fold: int) -> tuple[dict[str, Any], dict[str, tarfile.TarInfo]]:
+    return _open_index_generic(
+        tf, fold, f"fold_{int(fold)}/", "10X_full", FORMAT, ARRAYS, REQUIRED_SMALL, OPTIONAL_SMALL
+    )
+
+
+def _open_test_index(tf: tarfile.TarFile, fold: int) -> tuple[dict[str, Any], dict[str, tarfile.TarInfo]]:
+    return _open_index_generic(
+        tf, fold, f"fold_{int(fold)}_test/", "10X_test", TEST_FORMAT, TEST_ARRAYS, TEST_REQUIRED_SMALL
+    )
 
 
 def unpacked_bytes(tar_path: Path | str, fold: int) -> int:
     with tarfile.open(str(tar_path), "r:") as tf:
         index, _ = _open_index(tf, fold)
     return sum(index["arrays"][a]["n"] * CROP * CROP * 3 for a in ARRAYS) + MAX_SMALL_BYTES
+
+
+def unpacked_test_bytes(tar_path: Path | str, fold: int) -> int:
+    with tarfile.open(str(tar_path), "r:") as tf:
+        index, _ = _open_test_index(tf, fold)
+    return sum(index["arrays"][a]["n"] * CROP * CROP * 3 for a in TEST_ARRAYS) + MAX_SMALL_BYTES
 
 
 def read_pack(
@@ -215,13 +267,13 @@ def read_pack(
     try:
         tf = tarfile.open(str(tar_path), "r:")
     except tarfile.TarError as exc:
-        raise ValueError(f"Không mở được gói dữ liệu: {exc}") from exc
+        raise ValueError(f"Failed to open data archive: {exc}") from exc
     with tf, ThreadPoolExecutor(n_workers) as pool:
         index, members = _open_index(tf, fold)
         for rel, expected in index["files"].items():
             data = tf.extractfile(members[rel]).read()
             if sha256_bytes(data) != expected:
-                raise ValueError(f"Sai SHA-256 trong gói: {rel}")
+                raise ValueError(f"SHA-256 mismatch inside archive: {rel}")
             (out / rel).write_bytes(data)
             hashes[rel] = expected
         for name in ARRAYS:
@@ -237,11 +289,69 @@ def read_pack(
                     digest.update(raw)
                     f.write(raw)
                     if progress is not None and (i % 2000 == 0 or i == info["n"]):
-                        progress(f"  giải nén {name}: {i}/{info['n']}")
+                        progress(f"  unpack {name}: {i}/{info['n']}")
                 f.flush()
                 os.fsync(f.fileno())
             if digest.hexdigest() != info["npy_sha256"]:
-                raise ValueError(f"Sai SHA-256 sau khi giải nén: {rel}")
+                raise ValueError(f"SHA-256 mismatch after unpacking: {rel}")
+            hashes[rel] = digest.hexdigest()
+    for rel, digest_hex in hashes.items():
+        write_sha256_sidecar(out / rel, digest=digest_hex)
+    return hashes
+
+
+def read_test_pack(
+    tar_path: Path | str,
+    fold: int,
+    out_dir: Path | str,
+    workers: int = 0,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, str]:
+    out = Path(out_dir)
+    (out / "10X_test").mkdir(parents=True, exist_ok=True)
+    hashes: dict[str, str] = {}
+    records_by_array: dict[str, list[dict[str, Any]]] = {}
+    n_workers = _workers(workers)
+    try:
+        tf = tarfile.open(str(tar_path), "r:")
+    except tarfile.TarError as exc:
+        raise ValueError(f"Failed to open test archive: {exc}") from exc
+    with tf, ThreadPoolExecutor(n_workers) as pool:
+        index, members = _open_test_index(tf, fold)
+        for rel, expected in index["files"].items():
+            data = tf.extractfile(members[rel]).read()
+            if sha256_bytes(data) != expected:
+                raise ValueError(f"SHA-256 mismatch inside test archive: {rel}")
+            if rel.endswith("_records.json"):
+                name = Path(rel).name.removesuffix("_records.json")
+                records_by_array[name] = _check_records_obj(
+                    json.loads(data.decode("utf-8")), index["arrays"][name]["n"], rel
+                )
+            elif rel == "10X_test/test_patient_ids.json":
+                _check_test_patient_ids(json.loads(data.decode("utf-8")))
+            (out / rel).write_bytes(data)
+            hashes[rel] = expected
+        for name in TEST_ARRAYS:
+            info = index["arrays"][name]
+            recs = records_by_array[name]
+            src = tf.extractfile(members[f"10X_test/{name}.webps"])
+            header = npy_header(info["n"])
+            digest = hashlib.sha256(header)
+            rel = f"10X_test/{name}.npy"
+            with open(out / rel, "wb") as f:
+                f.write(header)
+                blobs = (src.read(size) for size in info["sizes"])
+                for i, raw in enumerate(_ordered_map(pool, decode_crop, blobs, 4 * n_workers)):
+                    if sha256_bytes(raw) != recs[i]["crop_sha256"].lower():
+                        raise ValueError(f"crop_sha256 mismatch in {rel}[{i}].")
+                    digest.update(raw)
+                    f.write(raw)
+                    if progress is not None and ((i + 1) % 2000 == 0 or (i + 1) == info["n"]):
+                        progress(f"  unpack {name}: {i + 1}/{info['n']}")
+                f.flush()
+                os.fsync(f.fileno())
+            if digest.hexdigest() != info["npy_sha256"]:
+                raise ValueError(f"SHA-256 mismatch after unpacking: {rel}")
             hashes[rel] = digest.hexdigest()
     for rel, digest_hex in hashes.items():
         write_sha256_sidecar(out / rel, digest=digest_hex)
@@ -249,14 +359,14 @@ def read_pack(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Đóng gói dữ liệu train/val của một fold (nén không mất dữ liệu).")
+    ap = argparse.ArgumentParser(description="Pack train/val data for one fold using lossless WebP.")
     ap.add_argument("--bank-dir", required=True)
     ap.add_argument("--fold", type=int, required=True, choices=[0, 1, 2, 3, 4])
     ap.add_argument("--out", required=True)
     ap.add_argument("--workers", type=int, default=2)
     args = ap.parse_args(argv)
     res = write_pack(args.bank_dir, args.fold, args.out, workers=args.workers)
-    print(f"{res['sha256']}  {Path(res['archive']).name}  {res['bytes']} byte")
+    print(f"{res['sha256']}  {Path(res['archive']).name}  {res['bytes']} bytes")
     return 0
 
 

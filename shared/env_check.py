@@ -78,14 +78,16 @@ def package_versions(env_spec: dict[str, Any]) -> dict[str, str | None]:
 def version_errors(env_spec: dict[str, Any], python: str, found: dict[str, str | None]) -> list[str]:
     errors = []
     if ".".join(python.split(".")[:2]) != env_spec["python"]:
-        errors.append(f"Python đang dùng là {python}, cần {env_spec['python']}.x. Hãy tạo lại môi trường ảo bằng python{env_spec['python']}.")
+        errors.append(
+            f"Python version is {python}, expected {env_spec['python']}.x. Recreate the virtual environment with python{env_spec['python']}."
+        )
     wrong = [
-        f"{name} cần {want}, đang có {found.get(name) or 'chưa cài'}"
+        f"{name} requires {want}, found {found.get(name) or 'missing'}"
         for name, want in env_spec["packages"].items()
         if (found.get(name) or "").split("+")[0] != want
     ]
     if wrong:
-        errors.append("Sai phiên bản thư viện: " + "; ".join(wrong) + ". Hãy chạy: python -m pip install -r requirements.lock")
+        errors.append("Package version mismatch: " + "; ".join(wrong) + ". Run: python -m pip install -r requirements.lock")
     return errors
 
 
@@ -97,20 +99,20 @@ def hardware_errors(info: dict[str, Any], spec: dict[str, Any], min_macos: str) 
     errors = []
     if info["system"] == "Darwin":
         if info["arch"] != "arm64":
-            errors.append("Python đang chạy qua Rosetta (x86_64). Hãy cài Python bản arm64 rồi tạo lại môi trường ảo.")
+            errors.append("Python is running under Rosetta (x86_64). Install native arm64 Python and recreate the virtual environment.")
         if info["macos"] and _version_tuple(info["macos"]) < _version_tuple(min_macos):
-            errors.append(f"macOS {info['macos']} quá cũ, cần macOS {min_macos} trở lên.")
+            errors.append(f"macOS {info['macos']} is too old; macOS {min_macos} or newer is required.")
     if info["device"] == "cpu":
-        errors.append("Không tìm thấy GPU (Apple MPS hoặc CUDA). Không train bằng CPU.")
+        errors.append("No GPU found (Apple MPS or CUDA). CPU training is not supported.")
     elif info["gpu_memory_gb"] < float(spec.get("min_vram_gb_default") or 0):
         errors.append(
-            f"Bộ nhớ GPU dùng được là {info['gpu_memory_gb']} GB, mô hình cần {spec['min_vram_gb_default']} GB. "
-            "Không giảm batch size; cần máy nhiều bộ nhớ hơn."
+            f"Usable GPU memory is {info['gpu_memory_gb']} GB, but {spec['min_vram_gb_default']} GB is required. "
+            "Do not lower the batch size; use a machine with more memory."
         )
     if info["free_disk_gb"] < float(spec.get("min_disk_gb") or 0):
-        errors.append(f"Đĩa chỉ còn {info['free_disk_gb']} GB trống, cần ít nhất {spec['min_disk_gb']} GB cho kết quả.")
+        errors.append(f"Only {info['free_disk_gb']} GB of disk is free; at least {spec['min_disk_gb']} GB is required.")
     if mps_fallback_enabled():
-        errors.append("Biến PYTORCH_ENABLE_MPS_FALLBACK đang bật. Hãy chạy: unset PYTORCH_ENABLE_MPS_FALLBACK")
+        errors.append("PYTORCH_ENABLE_MPS_FALLBACK is enabled. Run: unset PYTORCH_ENABLE_MPS_FALLBACK")
     return errors
 
 

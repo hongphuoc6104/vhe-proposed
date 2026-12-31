@@ -1,4 +1,4 @@
-from shared.kiem_tra import main
+from shared.verify_env import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

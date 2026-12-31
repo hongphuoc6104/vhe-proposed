@@ -1,9 +1,9 @@
-name: kiem_thu
+name: ci
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
-  kiem_thu:
+  ci:
     strategy:
       fail-fast: false
       matrix:
@@ -26,7 +26,7 @@ jobs:
           python -m pip install -r torch.txt --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r rest.txt
       - run: python -m unittest discover -s tests -v
-      - name: Phép tính và mô hình trên GPU Apple của máy ảo
+      - name: Verify Apple MPS operations and model preflight
         if: runner.os == 'macOS'
         run: |
           python - <<'EOF'
@@ -42,10 +42,10 @@ jobs:
               usable = False
               print(exc)
           if not usable:
-              print("::warning title=CHƯA KIỂM TRA GPU APPLE::Máy ảo này không dùng được MPS nên bước này KHÔNG chạy phép kiểm tra nào.")
+              print("::warning title=MPS UNAVAILABLE::MPS is unavailable on this runner; Apple GPU checks were skipped.")
               sys.exit(0)
           device = torch.device("mps")
-          print("Thông tin:", check_operations(device, UNUSED_OPERATIONS))
+          print("Unused ops:", check_operations(device, UNUSED_OPERATIONS))
           differences, errors = check_operations(device)
           preflight = adapter.preflight_check(Path("."), Path("weights"), "auto")
           print(differences, errors, preflight, sep="\n")

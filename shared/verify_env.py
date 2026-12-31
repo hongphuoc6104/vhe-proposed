@@ -14,10 +14,10 @@ from shared.atomic_io import atomic_write_json
 from shared.config_io import load_config, resolve_dir
 from shared.device import empty_cache, pick_device
 from shared.device_ops import UNUSED_OPERATIONS, check_operations, layer_difference, relative_difference
-from shared.du_lieu_gia_lap import make_bank
 from shared.env_check import check_environment, keep_awake
-from shared.kiem_ro_ri_goi import check_fold_bank, check_folds_public
-from shared.tai_du_lieu import prepare_fold
+from shared.leak_check import check_fold_bank, check_folds_public
+from shared.prepare_data import prepare_fold
+from shared.synthetic_data import make_bank
 from shared.train_cli import ACCEPT_VERSIONS, load_adapter, require_environment
 
 FOUR_MODELS_GB = 170
@@ -47,21 +47,21 @@ def flatten(value: Any, prefix: str = "") -> dict[str, Any]:
 def load_flat(run_dir: Path) -> dict[str, Any]:
     paths = sorted(run_dir.rglob("latest.pt"), key=lambda p: p.stat().st_mtime)
     if not paths:
-        raise RuntimeError("Mô hình không lưu checkpoint latest.pt khi dừng.")
+        raise RuntimeError("Model did not write latest.pt checkpoint.")
     return flatten(torch.load(paths[-1], map_location="cpu", weights_only=False))
 
 
 def resume_ratio(middle: dict[str, Any], straight: dict[str, Any], resumed: dict[str, Any]) -> float:
     if straight.keys() != resumed.keys():
-        raise RuntimeError("Checkpoint sau khi chạy tiếp thiếu hoặc thừa thành phần.")
+        raise RuntimeError("Resumed checkpoint keys do not match uninterrupted run.")
     difference = change = 0.0
     for key, a in straight.items():
         b = resumed[key]
         if isinstance(a, torch.Tensor) and a.is_floating_point():
             if not (isinstance(b, torch.Tensor) and b.is_floating_point() and a.shape == b.shape):
-                raise RuntimeError(f"Chạy tiếp không khôi phục đúng trạng thái: {key}")
+                raise RuntimeError(f"Resume state mismatch for tensor: {key}")
             if not (bool(torch.isfinite(a).all()) and bool(torch.isfinite(b).all())):
-                raise RuntimeError(f"Checkpoint chứa giá trị không hữu hạn (NaN/Inf): {key}")
+                raise RuntimeError(f"Non-finite value (NaN/Inf) in checkpoint: {key}")
             if _is_pool_image_key(key):
                 continue
             difference += float((a.double() - b.double()).square().sum())
@@ -70,10 +70,10 @@ def resume_ratio(middle: dict[str, Any], straight: dict[str, Any], resumed: dict
                 change += float((a.double() - old.double()).square().sum())
         elif isinstance(a, (torch.Tensor, np.ndarray)):
             if not isinstance(b, (torch.Tensor, np.ndarray)) or not np.array_equal(np.asarray(a), np.asarray(b)):
-                raise RuntimeError(f"Chạy tiếp không khôi phục đúng trạng thái: {key}")
+                raise RuntimeError(f"Resume state mismatch for array: {key}")
         elif isinstance(a, int):
             if type(b) is not type(a) or a != b:
-                raise RuntimeError(f"Chạy tiếp không khôi phục đúng trạng thái: {key}")
+                raise RuntimeError(f"Resume state mismatch for integer: {key}")
     return math.sqrt(difference / max(change, 1e-30))
 
 
@@ -82,7 +82,7 @@ def compare_resume(
 ) -> float:
     ratio = resume_ratio(middle, straight, resumed)
     if not ratio <= limit:
-        raise RuntimeError(f"Chạy tiếp cho kết quả khác chạy liền: tỉ lệ lệch {ratio:.2f}, cho phép {limit:g}.")
+        raise RuntimeError(f"Resume diverged from straight run: ratio {ratio:.2f}, limit {limit:g}.")
     return ratio
 
 
@@ -92,23 +92,23 @@ def check_parity(adapter: Any, device: torch.device, weights_dir: Path) -> dict[
     expected = adapter.parity_tensors(torch.device("cpu"), weights_dir)
     actual = adapter.parity_tensors(device, weights_dir)
     if expected.keys() != actual.keys():
-        raise RuntimeError(f"Mô hình trên {device.type} thiếu giá trị so với CPU.")
+        raise RuntimeError(f"Model output keys on {device.type} do not match CPU.")
     gaps, wrong = {}, []
     for name, want in expected.items():
         got, want = actual[name].float().cpu(), want.float().cpu()
         checks = [(name, relative_difference(got, want), PARITY_LIMIT)]
         if want.dim() == 1:
-            checks.append((f"{name} (lớp lệch nhất)", layer_difference(got, want), LAYER_LIMIT))
+            checks.append((f"{name} (worst layer)", layer_difference(got, want), LAYER_LIMIT))
         for label, gap, limit in checks:
             gaps[label] = gap
             if not gap <= limit:
-                wrong.append(f"{label} lệch {gap:.1e}, cho phép {limit:.0e}")
+                wrong.append(f"{label} diff {gap:.1e}, limit {limit:.0e}")
     if wrong:
-        raise RuntimeError(f"Mô hình trên {device.type} khác CPU: " + "; ".join(wrong[:8]))
+        raise RuntimeError(f"Model mismatch on {device.type} vs CPU: " + "; ".join(wrong[:8]))
     name = max(gaps, key=gaps.get)
-    print(f"  Mô hình khớp CPU, lệch lớn nhất {gaps[name]:.1e} ở {name}.")
+    print(f"  parity ok (max diff {gaps[name]:.1e} at {name})")
     if gaps[name] > PARITY_NOTICE:
-        print("  LƯU Ý: độ lệch này trong giới hạn nhưng cao hơn thường thấy. Hãy gửi logs/kiem_tra.json cho nhóm.")
+        print("  NOTE: difference is within limits but higher than usual; share logs/verify_env.json.")
     return gaps
 
 
@@ -120,27 +120,27 @@ def trial_training(adapter: Any, fold: int, data_dir: Path, work: Path, weights_
         )
         bad = [k for k, v in result["last_losses"].items() if not math.isfinite(v)]
         if result["final_step"] != stop or bad:
-            raise RuntimeError(f"Chạy thử sai: bước {result['final_step']}/{stop}, loss không hữu hạn: {bad}")
+            raise RuntimeError(f"Trial run failed: step {result['final_step']}/{stop}, non-finite losses: {bad}")
         gc.collect()
         return result
 
-    straight = run("lien", 2 * steps)
-    run("tiep", steps)
-    middle = load_flat(work / "tiep")
-    run("tiep", 2 * steps)
-    lien_flat = load_flat(work / "lien")
-    tiep_flat = load_flat(work / "tiep")
-    ratio = resume_ratio(middle, lien_flat, tiep_flat)
+    straight = run("straight", 2 * steps)
+    run("resume", steps)
+    middle = load_flat(work / "resume")
+    run("resume", 2 * steps)
+    straight_flat = load_flat(work / "straight")
+    resumed_flat = load_flat(work / "resume")
+    ratio = resume_ratio(middle, straight_flat, resumed_flat)
     baseline: float | None = None
     if not ratio <= RESUME_LIMIT:
         if device_str == "cpu":
-            raise RuntimeError(f"Chạy tiếp cho kết quả khác chạy liền: tỉ lệ lệch {ratio:.2f}, cho phép {RESUME_LIMIT:g}.")
-        run("lien2", 2 * steps)
-        baseline = resume_ratio(middle, lien_flat, load_flat(work / "lien2"))
+            raise RuntimeError(f"Resume diverged from straight run: ratio {ratio:.2f}, limit {RESUME_LIMIT:g}.")
+        run("straight2", 2 * steps)
+        baseline = resume_ratio(middle, straight_flat, load_flat(work / "straight2"))
         limit = max(RESUME_LIMIT, 2.0 * baseline)
         if not (math.isfinite(baseline) and baseline <= MAX_NONDET_BASELINE and ratio <= limit):
             raise RuntimeError(
-                f"Chạy tiếp cho kết quả khác chạy liền: tỉ lệ lệch {ratio:.2f}, nền thiết bị {baseline:.2f}, cho phép {limit:.2f}."
+                f"Resume diverged from straight run: ratio {ratio:.2f}, baseline {baseline:.2f}, limit {limit:.2f}."
             )
     summary: dict[str, Any] = {
         "steps": 2 * steps,
@@ -168,10 +168,10 @@ def run_checks(args: argparse.Namespace, adapter: Any, root: Path, report: dict[
     spec = adapter.get_model_spec()
     cfg = load_config(args.config, root)
     weights_dir = resolve_dir("weights_dir", None, cfg, root)
-    report.update(package=spec["package_name"], fold=args.fold, synthetic=args.gia_lap, precision=spec["precision"])
+    report.update(package=spec["package_name"], fold=args.fold, synthetic=args.synthetic, precision=spec["precision"])
 
-    print("[1/5] Máy và thư viện", flush=True)
-    if args.cho_phep_cpu:
+    print("[1/5] Environment", flush=True)
+    if args.allow_cpu:
         spec = {**spec, "min_vram_gb_default": 0}
         device, device_str = torch.device("cpu"), "cpu"
     else:
@@ -180,57 +180,56 @@ def run_checks(args: argparse.Namespace, adapter: Any, root: Path, report: dict[
         machine = report["environment"]["machine"]
         device, device_str = pick_device(), "auto"
         print(
-            f"  {machine['chip']}, macOS {machine['macos']}, RAM {machine['ram_gb']} GB (đang trống {machine['available_ram_gb']} GB), "
-            f"GPU dùng được {machine['gpu_memory_gb']} GB, đĩa trống {machine['free_disk_gb']} GB, torch {machine['torch']}"
+            f"  {machine['chip']}, macOS {machine['macos']}, RAM {machine['ram_gb']} GB "
+            f"(free {machine['available_ram_gb']} GB), GPU {machine['gpu_memory_gb']} GB, "
+            f"disk {machine['free_disk_gb']} GB, torch {machine['torch']}"
         )
         if machine["gpu_memory_gb"] < FOUR_MODELS_GB:
-            print(f"  CẢNH BÁO: cả bốn mô hình cùng lúc cần khoảng {FOUR_MODELS_GB} GB. Máy này phải chạy ít mô hình hơn mỗi lúc.")
+            print(f"  WARNING: running all 4 models concurrently requires ~{FOUR_MODELS_GB} GB GPU memory.")
 
-    print(f"[2/5] Các phép tính trên {device.type}, float32", flush=True)
+    print(f"[2/5] Operations on {device.type} (float32)", flush=True)
     report["operations"], errors = check_operations(device)
     if errors:
         report["operation_errors"] = errors
-        raise RuntimeError("Phép tính không đạt. Hãy cập nhật macOS và cài đúng requirements.lock.\n" + "\n".join(errors))
+        raise RuntimeError("Operation check failed:\n" + "\n".join(errors))
 
     report["unused_operations"], known = check_operations(device, UNUSED_OPERATIONS)
     for message in known:
-        print(f"  Thông tin, không phải lỗi, mã train đã tránh phép tính này: {message}")
+        print(f"  info (unused by training): {message}")
 
-    print("[3/5] Mô hình, so với CPU", flush=True)
-    pre = adapter.preflight_check(repo_root=root, weights_dir=weights_dir, device=device_str, allow_cpu_test=args.cho_phep_cpu)
+    print("[3/5] Model parity vs CPU", flush=True)
+    pre = adapter.preflight_check(repo_root=root, weights_dir=weights_dir, device=device_str, allow_cpu_test=args.allow_cpu)
     for message in pre["messages"]:
         print(f"  {message}")
     if not pre["ok"]:
-        raise RuntimeError("Kiểm tra mô hình không đạt.")
+        raise RuntimeError("Model preflight check failed.")
     report["model_difference_from_cpu"] = check_parity(adapter, device, weights_dir)
     empty_cache(device)
 
-    print("[4/5] Dữ liệu", flush=True)
+    print("[4/5] Data", flush=True)
     ok, errors, folds = check_folds_public(root / "folds_public.json")
     if not ok:
         raise RuntimeError(" ".join(errors))
-    if args.gia_lap:
+    if args.synthetic:
         data_dir = make_bank(work / "data", folds, args.fold)
     else:
         data_dir = prepare_fold(args.fold, cfg, resolve_dir("data_dir", None, cfg, root), root)
-        print("  kiểm tra lại toàn bộ mã SHA-256 và rò rỉ bệnh nhân, vài phút...", flush=True)
-    ok, errors, summary = check_fold_bank(data_dir, folds, args.fold, allow_partial_patients=args.gia_lap)
+    ok, errors, summary = check_fold_bank(data_dir, folds, args.fold, allow_partial_patients=args.synthetic)
     report["data"] = summary
     if not ok:
-        raise RuntimeError("Dữ liệu không đạt, hãy xóa thư mục của fold này rồi tải lại. " + " ".join(errors[:5]))
+        raise RuntimeError("Data check failed: " + " ".join(errors[:5]))
 
-    print(f"[5/5] Train thử {2 * args.so_buoc} bước thật, lưu, chạy tiếp, so sánh", flush=True)
-    trial = trial_training(adapter, args.fold, data_dir, work, weights_dir, device_str, args.so_buoc)
+    print(f"[5/5] Trial training ({2 * args.steps} steps, save/resume check)", flush=True)
+    trial = trial_training(adapter, args.fold, data_dir, work, weights_dir, device_str, args.steps)
     report["trial"] = trial
     hours = hours_per_fold(
-        adapter, trial, fold=args.fold, data_dir=data_dir, work_dir=work / "do", weights_dir=weights_dir, device_str=device_str
+        adapter, trial, fold=args.fold, data_dir=data_dir, work_dir=work / "bench", weights_dir=weights_dir, device_str=device_str
     )
     report["hours_per_fold"], report["hours_five_folds"] = round(hours, 2), round(5 * hours, 2)
-    print(f"  {trial['sec_per_step']:.2f} giây/bước, bộ nhớ GPU cao nhất {trial['peak_gpu_gb']:.1f} GB, lệch khi chạy tiếp {trial['resume_difference']:.1e}")
-    print(f"  Ước tính: 1 fold {hours:.1f} giờ, 5 fold {5 * hours:.1f} giờ (đo trong điều kiện máy lúc này).")
-    print("  Chạy nhiều mô hình cùng lúc thì mỗi mô hình chậm hơn con số này.")
-    print(f"  Cả bốn mô hình cùng lúc cần khoảng {FOUR_MODELS_GB} GB (ước tính). Hãy cộng bộ nhớ GPU cao nhất của bốn gói;")
-    print("  nếu tổng gần bằng hoặc vượt phần GPU dùng được ở mục 1 thì chạy ít mô hình hơn mỗi lúc.")
+    print(
+        f"  {trial['sec_per_step']:.2f} s/step | peak {trial['peak_gpu_gb']:.1f} GB | "
+        f"resume diff {trial['resume_difference']:.1e} | est {hours:.1f} h/fold ({5 * hours:.1f} h for 5 folds)"
+    )
 
 
 def clean_text(text: str, root: Path) -> str:
@@ -238,16 +237,16 @@ def clean_text(text: str, root: Path) -> str:
 
 
 def main(argv: list[str] | None = None, adapter: Any = None, repo_root: Path | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Kiểm tra máy, dữ liệu và train thử trước khi train thật.", allow_abbrev=False)
-    ap.add_argument("--gia-lap", action="store_true", help="dùng ảnh tạo ngẫu nhiên, không cần tải dữ liệu")
+    ap = argparse.ArgumentParser(description="Verify hardware, data integrity, and training resume.", allow_abbrev=False)
+    ap.add_argument("--synthetic", action="store_true", help="use synthetic crops instead of real data")
     ap.add_argument("--fold", type=int, default=0, choices=range(5))
     ap.add_argument("--config")
-    ap.add_argument("--so-buoc", type=int, default=6, help="nửa số bước train thử")
+    ap.add_argument("--steps", type=int, default=6, help="half the number of trial steps")
     ap.add_argument(ACCEPT_VERSIONS, action="store_true", dest="accept_versions")
-    ap.add_argument("--cho-phep-cpu", action="store_true", help="chỉ để kiểm thử mã, rất chậm")
+    ap.add_argument("--allow-cpu", action="store_true", help="allow CPU execution for tests only")
     args = ap.parse_args(argv)
     root = Path(repo_root or Path(__file__).resolve().parent.parent)
-    work = root / "runs" / "_kiem_tra"
+    work = root / "runs" / "_verify_env"
     report: dict[str, Any] = {"ok": False, "time_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     awake = keep_awake()
     try:
@@ -256,17 +255,17 @@ def main(argv: list[str] | None = None, adapter: Any = None, repo_root: Path | N
         run_checks(args, adapter or load_adapter(), root, report, work)
         report["ok"] = True
     except KeyboardInterrupt:
-        report["error"] = "người dùng dừng"
+        report["error"] = "interrupted by user"
     except Exception as exc:
         report["error"] = clean_text(f"{type(exc).__name__}: {exc}", root)
-        print(f"THẤT BẠI: {exc}", file=sys.stderr)
+        print(f"FAIL: {exc}", file=sys.stderr)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-        atomic_write_json(root / "logs" / "kiem_tra.json", report)
+        atomic_write_json(root / "logs" / "verify_env.json", report)
         if awake is not None:
             awake.terminate()
-    print("KẾT LUẬN: " + ("ĐẠT, có thể train." if report["ok"] else "CHƯA ĐẠT, chưa nên train."))
-    print("Báo cáo để gửi lại nhóm: logs/kiem_tra.json")
+    print("RESULT: " + ("PASS" if report["ok"] else "FAIL"))
+    print("Report: logs/verify_env.json")
     return 0 if report["ok"] else 1
 
 

@@ -13,7 +13,7 @@ class TrainCrops(Dataset):
         for path in self.files:
             shape = np.load(path, mmap_mode="r").shape
             if len(shape) != 4 or shape[0] == 0 or min(shape[1:3]) < settings["crop"] or shape[3] != 3:
-                raise ValueError(f"Dữ liệu {path.name} có kích thước không hợp lệ: {shape}.")
+                raise ValueError(f"Invalid shape for {path.name}: {shape}.")
             self.sizes.append(shape[0])
         self.crop = settings["crop"]
         self.seed = settings["seed"]

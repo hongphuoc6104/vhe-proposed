@@ -12,7 +12,7 @@ from typing import Any
 
 from shared.atomic_io import sha256_file, write_sha256_sidecar
 from shared.config_io import load_config, resolve_dir
-from shared.kiem_ro_ri_goi import is_forbidden_test_relpath
+from shared.leak_check import is_forbidden_test_relpath
 
 EXCLUDED_DIR_PARTS = {"data", "weights", "10x_test", ".git", "__pycache__", ".pytest_cache"}
 EXCLUDED_FILENAMES = {"config.json", ".env"}
@@ -46,10 +46,10 @@ def _add_bytes_to_tar(tf: tarfile.TarFile, arcname: str, data: bytes) -> None:
 def missing_results(run_dir: Path) -> list[str]:
     done = run_dir / "TRAIN_DONE.json"
     if not done.is_file():
-        return ["TRAIN_DONE.json (fold chưa train xong)"]
+        return ["TRAIN_DONE.json (fold training not completed)"]
     names = json.loads(done.read_text(encoding="utf-8")).get("milestone_files")
     if not names:
-        return ["danh sách trọng số trong TRAIN_DONE.json"]
+        return ["milestone_files list in TRAIN_DONE.json"]
     return [name for name in ["run_manifest.json", *names] if not (run_dir / name).is_file()]
 
 
@@ -68,13 +68,13 @@ def bundle_fold_results(
     run_dir = (runs_dir / f"fold_{fold}").resolve()
     logs_dir = (repo_root / "logs").resolve()
     if not run_dir.is_dir():
-        raise FileNotFoundError(f"Không tìm thấy thư mục kết quả huấn luyện: {run_dir}")
+        raise FileNotFoundError(f"Training run directory not found: {run_dir}")
 
     missing = missing_results(run_dir)
     if missing and not allow_partial:
         raise RuntimeError(
-            f"Fold {fold} chưa đủ kết quả, thiếu: {', '.join(missing)}. Hãy train xong fold này rồi đóng gói lại. "
-            "Nếu nhóm yêu cầu gửi phần đang dở, thêm --chua-xong."
+            f"Fold {fold} results are incomplete; missing: {', '.join(missing)}. "
+            "Finish training this fold first, or pass --allow-incomplete."
         )
 
     candidates: list[tuple[Path, str]] = []
@@ -85,7 +85,7 @@ def bundle_fold_results(
         if extra.is_file():
             raw_artifacts.append(extra)
 
-    log_file = logs_dir / f"kiem_tra.json"
+    log_file = logs_dir / "verify_env.json"
     if log_file.is_file():
         raw_artifacts.append(log_file)
 
@@ -104,10 +104,10 @@ def bundle_fold_results(
                 rel_log = cand_resolved.relative_to(logs_dir).as_posix()
                 arcname = f"logs/{rel_log}"
             except ValueError:
-                warnings.append(f"Bỏ qua tệp nằm ngoài thư mục chạy/log: {cand.name}")
+                warnings.append(f"Skipped file outside run/logs directory: {cand.name}")
                 continue
         if is_excluded_arcname(arcname):
-            warnings.append(f"Đã loại bỏ tệp bị cấm khỏi gói kết quả: {arcname}")
+            warnings.append(f"Excluded forbidden file from result bundle: {arcname}")
             continue
         if arcname in seen_arcnames:
             continue
@@ -116,20 +116,14 @@ def bundle_fold_results(
 
     candidates.sort(key=lambda item: item[1])
     if not candidates:
-        raise ValueError(f"Không có tệp hợp lệ nào để đóng gói trong {run_dir}.")
+        raise ValueError(f"No valid files to bundle in {run_dir}.")
 
     file_records: list[dict[str, Any]] = []
     sha_lines: list[str] = []
     for fpath, arcname in candidates:
         digest = sha256_file(fpath)
         size_bytes = int(fpath.stat().st_size)
-        file_records.append(
-            {
-                "path": arcname,
-                "size_bytes": size_bytes,
-                "sha256": digest,
-            }
-        )
+        file_records.append({"path": arcname, "size_bytes": size_bytes, "sha256": digest})
         sha_lines.append(f"{digest}  {arcname}")
 
     sha_text = ("\n".join(sha_lines) + "\n").encode("utf-8")
@@ -146,7 +140,7 @@ def bundle_fold_results(
     manifest_bytes = (json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
     results_dir.mkdir(parents=True, exist_ok=True)
-    archive_name = f"{pkg_name}_fold{fold}_{'chua_xong' if missing else 'ket_qua'}.tar.gz"
+    archive_name = f"{pkg_name}_fold{fold}_{'incomplete' if missing else 'results'}.tar.gz"
     archive_path = results_dir / archive_name
 
     tmp_path: Path | None = None
@@ -196,13 +190,13 @@ def main(
     adapter: Any = None,
     repo_root: Path | None = None,
 ) -> int:
-    ap = argparse.ArgumentParser(description="Đóng gói kết quả huấn luyện một fold để gửi trả.")
+    ap = argparse.ArgumentParser(description="Bundle training results for one fold.")
     ap.add_argument("--fold", type=int, required=True, choices=[0, 1, 2, 3, 4])
     ap.add_argument("--config")
     ap.add_argument("--runs-dir", default=None)
     ap.add_argument("--results-dir", default=None)
     ap.add_argument("--include-latest", action="store_true")
-    ap.add_argument("--chua-xong", action="store_true", help="đóng gói cả khi fold chưa train xong")
+    ap.add_argument("--allow-incomplete", action="store_true")
     args = ap.parse_args(argv)
 
     root = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parent.parent
@@ -222,23 +216,23 @@ def main(
             runs_dir=runs_dir,
             results_dir=results_dir,
             include_latest=bool(args.include_latest),
-            allow_partial=args.chua_xong,
+            allow_partial=bool(args.allow_incomplete),
         )
         for w in res["warnings"]:
-            print(f"CẢNH BÁO: {w}")
+            print(f"WARNING: {w}")
         size_mb = float(res["size_bytes"]) / (1024.0 * 1024.0)
         if res["missing"]:
-            print(f"ĐÃ ĐÓNG GÓI PHẦN DỞ DANG CỦA FOLD {args.fold}, CÒN THIẾU: {', '.join(res['missing'])}")
+            print(f"PACKED INCOMPLETE FOLD {args.fold}, MISSING: {', '.join(res['missing'])}")
         else:
-            print("ĐÃ ĐÓNG GÓI KẾT QUẢ THÀNH CÔNG")
-        print(f"  Tệp nén : {res['archive_path']}")
-        print(f"  Sidecar : {res['sidecar_path']}")
-        print(f"  Số tệp  : {res['file_count']} (+ SHA256SUMS.txt, bundle_manifest.json)")
-        print(f"  Kích thước: {res['size_bytes']} byte ({size_mb:.2f} MiB)")
-        print(f"  SHA-256 : {res['archive_sha256']}")
+            print(f"PACKED RESULTS: fold {args.fold}")
+        print(f"  archive: {res['archive_path']}")
+        print(f"  sidecar: {res['sidecar_path']}")
+        print(f"  files:   {res['file_count']} (+ SHA256SUMS.txt, bundle_manifest.json)")
+        print(f"  size:    {res['size_bytes']} bytes ({size_mb:.2f} MiB)")
+        print(f"  sha256:  {res['archive_sha256']}")
         return 0
     except Exception as exc:
-        print(f"LỖI ĐÓNG GÓI: {exc}", file=sys.stderr)
+        print(f"PACK ERROR: {exc}", file=sys.stderr)
         return 1
 
 
