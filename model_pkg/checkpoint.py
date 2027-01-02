@@ -70,6 +70,17 @@ def save_generator(path, trainer):
     atomic_torch_save(path, payload)
 
 
+def save_critic(path, trainer):
+    part = trainer.part
+    payload = {
+        "critic": {k: v.detach().cpu() for k, v in trainer.critic.state_dict().items()},
+        "step": int(trainer.step_count),
+        "stage": part["name"],
+        "args": {"seed": trainer.settings["seed"], "fold": trainer.settings["fold"], **part},
+    }
+    atomic_torch_save(path, payload)
+
+
 def load_generator(path):
     if not path.is_file():
         raise RuntimeError(f"Missing generator from previous stage: {path.parent.name}/{path.name}.")

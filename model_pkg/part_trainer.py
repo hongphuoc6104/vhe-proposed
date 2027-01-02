@@ -6,6 +6,15 @@ import torch.nn.functional as F
 
 from model_pkg.discriminator import Discriminator
 from model_pkg.losses import LeCam, consistency_loss, d_loss, g_loss, glass_loss, nce_loss
+from model_pkg.match_critic import (
+    anchor_loss,
+    build_critic,
+    make_anchors,
+    match_ramp,
+    new_critic_generator,
+    perturb,
+    rank_loss,
+)
 from model_pkg.networks import PatchSampleMLP, ResnetGenerator, batch_norms, running_stats_untouched, update_ema
 from shared.device import autocast, rng_state, set_rng_state
 
@@ -51,6 +60,17 @@ class PartTrainer:
                 ("F", self.F.parameters()),
             )
         }
+        self.critic = None
+        self.match_rng = None
+        if "lambda_match" in part:
+            if self.reference is None:
+                raise ValueError(f"Match stage {part['name']} requires consistency=True.")
+            self.critic = build_critic(settings["seed"], device)
+            self.match_rng = new_critic_generator(settings["seed"])
+            self.set_critic_trainable(False)
+            self.optimizers["C"] = torch.optim.Adam(
+                self.critic.parameters(), lr=part["match_lr"], betas=(settings["beta1"], settings["beta2"])
+            )
         self.step_count = 0
 
     def autocast(self):
@@ -104,13 +124,19 @@ class PartTrainer:
         with torch.no_grad(), self.autocast():
             fake, tho_feats = self.G.forward_with_feats(tho)
         losses = self.train_discriminator(he, fake)
+        if self.critic is not None:
+            losses.update(self.train_critic(tho, he))
         leaf = fake.float().requires_grad_(True)
         with self.autocast():
             losses["g_gan"] = g_loss(self.D(leaf))
         (self.settings["lambda_gan"] * losses["g_gan"]).backward()
         with self.autocast():
             losses["nce"] = self.nce(leaf, tho_feats)
+        if self.critic is not None:
+            before_nce = leaf.grad.detach().clone()
         (part["lambda_nce"] * losses["nce"]).backward()
+        if self.critic is not None:
+            nce_grad_norm = (leaf.grad - before_nce).norm()
         glass = glass_loss(leaf, tho)
         if glass is not None:
             losses["glass"] = glass
@@ -120,6 +146,10 @@ class PartTrainer:
             losses["equi"] = equi
             ramp = min(1.0, (self.step_count + 1) / part["equi_warmup"])
             (part["lambda_equi"] * ramp * equi).backward()
+        if self.critic is not None:
+            match_loss, match_ratio = self.match_step(leaf, tho, nce_grad_norm)
+            losses["match"] = match_loss
+            losses["match_grad_ratio"] = match_ratio
         self.backward_through_generator(tho, leaf.grad)
 
         with torch.no_grad(), self.autocast():
@@ -145,6 +175,52 @@ class PartTrainer:
         self.optimizers["D"].step()
         self.D.set_trainable(False)
         return losses
+
+    def set_critic_trainable(self, flag):
+        self.critic.train(flag)
+        for p in self.critic.parameters():
+            p.requires_grad_(flag)
+
+    def train_critic(self, tho, he):
+        self.set_critic_trainable(True)
+        anchor_src, anchor_out, target, valid, weight = make_anchors(he.float(), self.match_rng)
+        anchor_logits = self.critic(anchor_src, perturb(anchor_out, self.match_rng))
+        c_anchor = anchor_loss(anchor_logits, target, valid, weight)
+        with torch.no_grad(), self.autocast():
+            ref_out = self.reference(tho)
+        c_rank = rank_loss(self.critic, perturb(ref_out.float(), self.match_rng), tho.float(), self.match_rng)
+        terms = []
+        if c_anchor is not None:
+            terms.append(c_anchor)
+        if c_rank is not None:
+            terms.append(0.5 * c_rank)
+        self.clear_gradients("C")
+        if terms:
+            sum(terms).backward()
+            self.optimizers["C"].step()
+        self.set_critic_trainable(False)
+        zero = torch.zeros((), device=self.device)
+        return {
+            "c_anchor": c_anchor if c_anchor is not None else zero,
+            "c_rank": c_rank if c_rank is not None else zero,
+        }
+
+    def match_step(self, leaf, tho, nce_grad_norm):
+        self.set_critic_trainable(False)
+        ramp = match_ramp(self.step_count, self.part)
+        zero = torch.zeros((), device=self.device)
+        if ramp == 0.0:
+            with torch.no_grad():
+                loss = rank_loss(self.critic, perturb(leaf.detach(), self.match_rng), tho.float(), self.match_rng)
+            return (loss if loss is not None else zero), zero
+        loss = rank_loss(self.critic, perturb(leaf, self.match_rng), tho.float(), self.match_rng)
+        if loss is None:
+            return zero, zero
+        before = leaf.grad.detach().clone()
+        (self.part["lambda_match"] * ramp * loss).backward()
+        match_norm = (leaf.grad - before).norm()
+        ratio = match_norm / nce_grad_norm if float(nce_grad_norm) > 0.0 else zero
+        return loss, ratio
 
     def nce(self, image, source_feats):
         with running_stats_untouched(self.G):
@@ -174,7 +250,7 @@ class PartTrainer:
             self.optimizers[name].zero_grad(set_to_none=True)
 
     def state(self):
-        return {
+        out = {
             "step": self.step_count,
             "G": self.G.state_dict(),
             "G_ema": self.ema.state_dict(),
@@ -184,12 +260,19 @@ class PartTrainer:
             "lecam": {"real": self.lecam.real, "fake": self.lecam.fake},
             "rng": rng_state(self.device),
         }
+        if self.critic is not None:
+            out["C"] = self.critic.state_dict()
+            out["critic_rng"] = self.match_rng.get_state()
+        return out
 
     def restore(self, state):
         self.G.load_state_dict(state["G"])
         self.ema.load_state_dict(state["G_ema"])
         self.D.load_without_encoder(state["D"])
         self.F.load_state_dict(state["F"])
+        if self.critic is not None:
+            self.critic.load_state_dict(state["C"])
+            self.match_rng.set_state(state["critic_rng"].cpu())
         for name, optimizer in self.optimizers.items():
             optimizer.load_state_dict(state["optimizers"][name])
         self.lecam.real, self.lecam.fake = list(state["lecam"]["real"]), list(state["lecam"]["fake"])

@@ -28,7 +28,7 @@ def get_model_spec():
         "min_vram_gb_grad_ckpt": None,
         "min_ram_gb": 16.0,
         "min_disk_gb": 10.0,
-        "expected_hours_per_fold_a100": 2.9,
+        "expected_hours_per_fold_a100": 3.5,
         "requires_kaiko": True,
         "precision": FROZEN["precision"],
         "total_steps": total_steps(FROZEN),
@@ -107,6 +107,9 @@ def run_training(
 
 def list_return_artifacts(run_dir, include_latest=False):
     names = [*milestone_names(FROZEN), "log.jsonl", "non_finite.json"]
+    for part in FROZEN["parts"]:
+        if "lambda_match" in part:
+            names.append(f"{part['name']}/critic_{part['export_steps'][-1]:06d}.pt")
     if include_latest:
         names.append("latest.pt")
     return [Path(run_dir) / n for n in names if (Path(run_dir) / n).is_file()]

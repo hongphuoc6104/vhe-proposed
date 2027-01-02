@@ -10,6 +10,7 @@ from model_pkg.checkpoint import (
     all_finite,
     load_generator,
     load_latest,
+    save_critic,
     save_generator,
     save_latest,
     stop_non_finite,
@@ -112,7 +113,11 @@ class FoldRunner:
         seed_all(self.settings["seed"], self.device)
         start = None
         if index > 0:
-            before = self.parts[index - 1]
+            part = self.parts[index]
+            source_name = part["start_from"] if "start_from" in part else self.parts[index - 1]["name"]
+            before = next((p for p in self.parts if p["name"] == source_name), None)
+            if before is None:
+                raise ValueError(f"Unknown start_from stage: {source_name}.")
             start = load_generator(self.run_dir / before["name"] / f"gen_{before['steps']:06d}.pt")
         return PartTrainer(self.settings, self.parts[index], self.device, self.encoder, start)
 
@@ -161,12 +166,15 @@ class FoldRunner:
             print(json.dumps(row), flush=True)
 
     def save(self, index, trainer, export):
-        name = self.parts[index]["name"]
+        part = self.parts[index]
+        name = part["name"]
         state = trainer.state()
         if not all_finite({k: v for k, v in state.items() if k != "rng"}):
             stop_non_finite(self.run_dir, name, trainer.step_count, "weights or optimizer state")
         if export:
             save_generator(self.run_dir / name / f"gen_{trainer.step_count:06d}.pt", trainer)
+            if trainer.critic is not None and trainer.step_count == part["export_steps"][-1]:
+                save_critic(self.run_dir / name / f"critic_{trainer.step_count:06d}.pt", trainer)
         save_latest(
             self.run_dir, {"settings": self.settings, "part": index, "losses": self.losses, "trainer": state}
         )

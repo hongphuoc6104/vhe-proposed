@@ -67,6 +67,26 @@ FROZEN = {
             "equi_low_sigma": 6.0,
             "consistency": True,
         },
+        {
+            "name": "step3_match",
+            "steps": 2000,
+            "export_steps": [1000, 1500, 2000],
+            "batch_size": 12,
+            "lr": 5e-05,
+            "lambda_nce": 0.12,
+            "lambda_idt": 0.08,
+            "lambda_glass": 0.6,
+            "lambda_equi": 5.0,
+            "equi_warmup": 100,
+            "equi_low_weight": 0.3,
+            "equi_low_sigma": 6.0,
+            "consistency": True,
+            "start_from": "step2_start",
+            "lambda_match": 0.5,
+            "match_start": 500,
+            "match_full": 1000,
+            "match_lr": 1e-4,
+        },
     ],
 }
 
@@ -96,6 +116,11 @@ def settings_for_run(fold, grad_ckpt, device_type, test_overrides):
         part["batch_size"] = test_overrides.get("batch_size", part["batch_size"])
         if "part_steps" in test_overrides:
             steps = test_overrides["part_steps"]
+            if "match_start" in part:
+                start = max(0, part["match_start"] * steps // part["steps"])
+                full = part["match_full"] * steps // part["steps"]
+                part["match_start"] = start
+                part["match_full"] = max(start + 1, full)
             part["export_steps"] = sorted({max(1, s * steps // part["steps"]) for s in part["export_steps"]})
             part["steps"] = steps
     return settings
