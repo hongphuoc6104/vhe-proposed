@@ -123,8 +123,8 @@ class ProtocolTest(unittest.TestCase):
             "name": "step3_match",
             "start_from": "step2_start",
             "lambda_match": 0.5,
-            "match_start": 500,
-            "match_full": 1000,
+            "match_start": 1000,
+            "match_full": 1500,
             "match_lr": 1e-4,
         }
         self.assertEqual(parts[3], expected_match)
@@ -420,8 +420,8 @@ class MatchCriticTest(TempCase):
 
     def test_resume_step3_match_active_ramp(self):
         settings = tiny_settings(steps=6)
-        self.assertEqual(settings["parts"][3]["match_start"], 1)
-        self.assertEqual(settings["parts"][3]["match_full"], 3)
+        self.assertEqual(settings["parts"][3]["match_start"], 3)
+        self.assertEqual(settings["parts"][3]["match_full"], 4)
         full = self.runner("match_full", settings).run()
         self.runner("match_resumed", settings).run(20)
         resumed = self.runner("match_resumed", settings).run()
