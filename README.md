@@ -29,7 +29,7 @@ Shared frozen settings across all four models and all five patient-disjoint fold
 - Disk: >= 200 GB free space recommended before downloading data (unpacked 5-fold dataset in `../vhe-data` plus archive headroom, ~10 GiB per repo for `runs/` and `results/`, and one shared `.venv`).
 - Network: needed for package installation, downloading the dataset, and downloading Kaiko ViT-B/8 weights (~343 MB from `huggingface.co` into `weights/kaiko`) on the first run; training runs offline afterward.
 - Power: keep the machine plugged in and disable automatic OS restarts during data unpacking and training.
-- Reference speed: ~3.5 hours/fold on a single A100 GPU (estimated; measured directly on your machine by `verify_env.py`).
+- Reference speed: ~7.7 hours/fold on a single 80 GB A100 (extrapolated from a short benchmark at the real batch sizes: 2.22, 1.71, 1.89 and 2.17 s/step for the four stages, peak 71 GB); `verify_env.py` estimates it for your machine.
 
 ## Setup
 

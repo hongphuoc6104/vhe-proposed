@@ -29,7 +29,7 @@ def get_model_spec():
         "min_vram_gb_grad_ckpt": None,
         "min_ram_gb": 16.0,
         "min_disk_gb": 10.0,
-        "expected_hours_per_fold_a100": 3.5,
+        "expected_hours_per_fold_a100": 7.7,
         "requires_kaiko": True,
         "precision": FROZEN["precision"],
         "total_steps": total_steps(FROZEN),
