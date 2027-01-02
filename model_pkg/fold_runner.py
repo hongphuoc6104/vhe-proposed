@@ -18,7 +18,7 @@ from model_pkg.checkpoint import (
 )
 from model_pkg.data import make_loader
 from model_pkg.part_trainer import PartTrainer
-from model_pkg.protocol import milestone_names, total_steps
+from model_pkg.protocol import critic_names, milestone_names, total_steps
 from shared.device import empty_cache, peak_memory_gb, reset_peak_memory, seed_all, synchronize
 
 SAVE_EVERY_STEPS = 250
@@ -183,6 +183,8 @@ class FoldRunner:
         names = [n for n in milestone_names(self.settings) if (self.run_dir / n).is_file()]
         if done == total and len(names) != len(milestone_names(self.settings)):
             raise RuntimeError("Reached total steps but exported generator files are missing.")
+        if done == total and not all((self.run_dir / n).is_file() for n in critic_names(self.settings)):
+            raise RuntimeError("Reached total steps but the exported critic file is missing.")
         return {
             "completed": done == total,
             "final_step": done,

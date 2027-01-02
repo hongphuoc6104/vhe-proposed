@@ -56,6 +56,7 @@ def benchmark_part(settings, part, device, encoder, bank):
     seed_all(settings["seed"], device)
     reset_peak_memory(device)
     trainer = PartTrainer(settings, part, device, encoder, generator_state(settings))
+    trainer.step_count = part.get("match_full", 0)
     loader = make_loader(bank, settings, part["batch_size"], 0, BENCHMARK_WARMUP + BENCHMARK_STEPS, device)
     for i, (tho, he) in enumerate(loader):
         if i == BENCHMARK_WARMUP:

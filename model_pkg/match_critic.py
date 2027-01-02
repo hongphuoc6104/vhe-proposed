@@ -16,6 +16,7 @@ PERTURB_NOISE_STD = 4.0 / 255.0
 RGB_DIFF_THRESH = 4.0 / 255.0
 H_DIFF_THRESH = 0.05
 MIN_WEIGHT_SUM = 1e-3
+MIN_H_VISIBILITY = 0.2
 EDIT_KINDS = ("splice", "roll", "erase_h", "add_h", "wrong_source")
 
 _RUIFROK = np.array(
@@ -119,12 +120,12 @@ def render_from_conc(c_h, c_e, generator, device):
     intensity = torch.exp(-(a_h * c_h.unsqueeze(1) + a_e * c_e.unsqueeze(1)))
     intensity = gaussian_blur(intensity, sigma)
     noise = (torch.randn(intensity.shape, generator=generator, dtype=torch.float32) * SOURCE_NOISE_STD).to(device)
-    return (intensity + noise).clamp(0.0, 1.0)
+    return (intensity + noise).clamp(0.0, 1.0), a_h.flatten()
 
 
 def render_pseudo_source(y, generator, sign=None):
     c = clamped_conc(y)
-    intensity = render_from_conc(c[..., 0], c[..., 1], generator, y.device)
+    intensity, _ = render_from_conc(c[..., 0], c[..., 1], generator, y.device)
     return source_from_intensity(intensity, sign)
 
 
@@ -229,7 +230,7 @@ def make_anchors(y, generator, kinds=None, sign=None, return_details=False):
     device = y.device
     c_all = clamped_conc(y)
     y_rt = conc_to_rgb(c_all)
-    intensity = render_from_conc(c_all[..., 0], c_all[..., 1], generator, device)
+    intensity, h_visibility = render_from_conc(c_all[..., 0], c_all[..., 1], generator, device)
     if sign is None:
         sign = random_signs(b, generator, device)
     sources = source_from_intensity(intensity, sign)
@@ -250,19 +251,21 @@ def make_anchors(y, generator, kinds=None, sign=None, return_details=False):
             other = i
         if kind == "clean":
             src_list.append(sources[i])
-            out_list.append(y[i])
+            out_list.append(y_rt[i])
             tgt_list.append(torch.zeros((1, gh, gw), device=device, dtype=torch.float32))
             val_list.append(torch.ones((1, gh, gw), device=device, dtype=torch.float32))
             mask_list.append(zero_mask)
         elif kind == "wrong_source":
             src_list.append(sources[other])
-            out_list.append(y[i])
+            out_list.append(y_rt[i])
             tgt_list.append(torch.ones((1, gh, gw), device=device, dtype=torch.float32))
             val_list.append(torch.ones((1, gh, gw), device=device, dtype=torch.float32))
             mask_list.append(torch.ones((1, h, w), device=device, dtype=torch.float32))
         else:
             mask = sample_ellipse_mask(h, w, tissue[i, 0], generator, device)
             out_i, tgt_i, val_i = apply_masked_anchor(kind, i, other, y_rt, c_all, mask, generator)
+            if kind in ("erase_h", "add_h") and float(h_visibility[i]) < MIN_H_VISIBILITY:
+                val_i = val_i * (1.0 - tgt_i)
             src_list.append(sources[i])
             out_list.append(out_i)
             tgt_list.append(tgt_i)
@@ -278,6 +281,7 @@ def make_anchors(y, generator, kinds=None, sign=None, return_details=False):
             "masks": torch.stack(mask_list, dim=0),
             "y_rt": y_rt,
             "sources": sources,
+            "h_visibility": h_visibility,
         }
     return batch_src, batch_out, batch_tgt, batch_val, weight
 
@@ -286,15 +290,20 @@ def anchor_loss(logits, target, valid, weight):
     logits = logits.float()
     target = target.float()
     bce = target * F.softplus(-logits) + (1.0 - target) * F.softplus(logits)
-    per_class = []
-    for label in (0.0, 1.0):
-        w = weight * valid * (target == label).float()
-        denom = w.sum()
-        if float(denom) > MIN_WEIGHT_SUM:
-            per_class.append((bce * w).sum() / denom)
-    if not per_class:
+    whole = (target.flatten(1).amin(1) == 1.0).float().view(-1, 1, 1, 1)
+    classes = []
+    for groups in (((1.0 - target),), (target * (1.0 - whole), target * whole)):
+        means = []
+        for group in groups:
+            w = weight * valid * group
+            denom = w.sum()
+            if float(denom) > MIN_WEIGHT_SUM:
+                means.append((bce * w).sum() / denom)
+        if means:
+            classes.append(torch.stack(means).mean())
+    if not classes:
         return None
-    return torch.stack(per_class).mean()
+    return torch.stack(classes).mean()
 
 
 def rank_loss(critic, out_perturbed, tho, generator):

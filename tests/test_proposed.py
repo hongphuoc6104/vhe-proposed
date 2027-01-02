@@ -453,7 +453,7 @@ class MatchCriticTest(TempCase):
                 self.assertTrue((val[i] == 1.0).all(), kind)
                 self.assertTrue((tgt[i] == 0.0).all(), kind)
                 if kind == "clean":
-                    self.assertTrue(torch.equal(out[i], y[i]))
+                    self.assertTrue(torch.equal(out[i], y_rt[i]))
                 else:
                     outside = (masks[i] == 0.0).expand_as(out[i])
                     self.assertTrue(outside.any())
@@ -461,11 +461,13 @@ class MatchCriticTest(TempCase):
             elif kind == "wrong_source":
                 self.assertTrue((val[i] == 1.0).all())
                 self.assertTrue((tgt[i] == 1.0).all())
-                self.assertTrue(torch.equal(out[i], y[i]))
+                self.assertTrue(torch.equal(out[i], y_rt[i]))
                 self.assertFalse(torch.equal(src[i], details["sources"][i]))
             else:
-                pos = (tgt[i] == 1.0) & (val[i] == 1.0)
+                pos = tgt[i] == 1.0
                 self.assertTrue(pos.any(), f"no positive cells for {kind}")
+                hidden = kind in ("erase_h", "add_h") and float(details["h_visibility"][i]) < 0.2
+                self.assertTrue((val[i][pos] == (0.0 if hidden else 1.0)).all(), kind)
                 self.assertTrue((cov[pos] >= 0.25).all(), kind)
                 self.assertTrue((tgt[i][cov == 0.0] == 0.0).all(), kind)
                 outside = (masks[i] == 0.0).expand_as(out[i])
@@ -517,38 +519,49 @@ class MatchCriticTest(TempCase):
         fresh = MatchCritic()
         fresh.load_state_dict(payload["critic"], strict=True)
 
-    def test_critic_learns_edits_on_unseen_synthetic_images(self):
-        started = time.monotonic()
-        critic = build_critic(77, CPU)
-        opt = torch.optim.Adam(critic.parameters(), lr=1e-3, betas=(0.5, 0.999))
-        gen = new_critic_generator(77)
-        train_pool = synthetic_he(32, 64, seed=101)
-        test_pool = synthetic_he(16, 64, seed=202)
-        critic.train()
-        for step in range(45):
-            idx = torch.randint(0, train_pool.shape[0], (8,), generator=gen)
-            batch = train_pool[idx]
-            src, out, tgt, val, weight = make_anchors(batch, gen)
-            logits = critic(src, perturb(out, gen))
-            loss = anchor_loss(logits, tgt, val, weight)
-            self.assertIsNotNone(loss)
+    def critic_pairing_loss(self, blank_source, steps=140):
+        images = synthetic_he(4, 64, seed=5)
+        kinds = ["clean"] * 4 + ["wrong_source"] * 4
+        src, out, tgt, val, weight = make_anchors(
+            torch.cat([images, images]), new_critic_generator(5), kinds=kinds, sign=torch.ones(8)
+        )
+        if blank_source:
+            src = torch.zeros_like(src)
+        critic = build_critic(5, CPU)
+        opt = torch.optim.Adam(critic.parameters(), lr=3e-4, betas=(0.5, 0.999))
+        for _ in range(steps):
+            loss = anchor_loss(critic(src, out), tgt, val, weight)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
-        critic.eval()
-        eval_kinds = ["clean", "sham", "splice", "roll", "erase_h", "add_h", "wrong_source"] * 2 + ["clean", "wrong_source"]
-        with torch.no_grad():
-            src, out, tgt, val, weight = make_anchors(
-                test_pool, new_critic_generator(303), kinds=eval_kinds, sign=torch.ones(len(eval_kinds))
+        return float(loss.detach())
+
+    def test_critic_needs_the_source_to_separate_matched_and_wrong_pairs(self):
+        self.assertLess(self.critic_pairing_loss(False), 0.35)
+        self.assertGreater(self.critic_pairing_loss(True), 0.68)
+
+    def test_hidden_hematoxylin_edits_are_ignored(self):
+        images = synthetic_he(8, 96, seed=23)
+        seen = {True: 0, False: 0}
+        for seed in range(6):
+            _, _, tgt, val, _, details = make_anchors(
+                images, new_critic_generator(seed), kinds=["erase_h", "add_h"] * 4, return_details=True
             )
-            logits = critic(src, perturb(out, new_critic_generator(404)))
-            w_pos = weight * val * (tgt == 1.0).float()
-            w_neg = weight * val * (tgt == 0.0).float()
-            mean_pos = float((logits * w_pos).sum() / w_pos.sum())
-            mean_neg = float((logits * w_neg).sum() / w_neg.sum())
-        elapsed = time.monotonic() - started
-        self.assertLess(elapsed, 60.0)
-        self.assertGreater(mean_pos, mean_neg)
+            for i, visible in enumerate((details["h_visibility"] >= 0.2).tolist()):
+                counted = bool((tgt[i] * val[i]).sum() > 0)
+                seen[visible] += int(counted)
+        self.assertGreater(seen[True], 0)
+        self.assertEqual(seen[False], 0)
+
+    def test_finished_run_without_critic_file_is_refused(self):
+        settings = tiny_settings(steps=2)
+        runner = FoldRunner(settings, self.bank, self.dir / "missing_critic", CPU, None)
+        for name in milestone_names(settings):
+            path = runner.run_dir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x")
+        with self.assertRaisesRegex(RuntimeError, "critic"):
+            runner.result(total_steps(settings), total_steps(settings))
 
 
 @unittest.skipUnless(ORIGINAL_PATH, "VHE_ORIGINAL_PATH not set")

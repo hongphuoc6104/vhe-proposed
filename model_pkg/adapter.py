@@ -10,6 +10,7 @@ from model_pkg.protocol import (
     FROZEN,
     MODEL_FAMILY,
     PACKAGE_NAME,
+    critic_names,
     milestone_names,
     protocol_config,
     settings_for_run,
@@ -106,10 +107,7 @@ def run_training(
 
 
 def list_return_artifacts(run_dir, include_latest=False):
-    names = [*milestone_names(FROZEN), "log.jsonl", "non_finite.json"]
-    for part in FROZEN["parts"]:
-        if "lambda_match" in part:
-            names.append(f"{part['name']}/critic_{part['export_steps'][-1]:06d}.pt")
+    names = [*milestone_names(FROZEN), *critic_names(FROZEN), "log.jsonl", "non_finite.json"]
     if include_latest:
         names.append("latest.pt")
     return [Path(run_dir) / n for n in names if (Path(run_dir) / n).is_file()]

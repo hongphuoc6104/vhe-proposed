@@ -130,6 +130,10 @@ def total_steps(settings):
     return sum(part["steps"] for part in settings["parts"])
 
 
+def critic_names(settings):
+    return [f"{p['name']}/critic_{p['export_steps'][-1]:06d}.pt" for p in settings["parts"] if "lambda_match" in p]
+
+
 def milestone_names(settings):
     return [f"{p['name']}/gen_{s:06d}.pt" for p in settings["parts"] for s in p["export_steps"]]
 
