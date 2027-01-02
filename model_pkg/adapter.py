@@ -10,7 +10,6 @@ from model_pkg.protocol import (
     FROZEN,
     MODEL_FAMILY,
     PACKAGE_NAME,
-    critic_names,
     milestone_names,
     protocol_config,
     settings_for_run,
@@ -29,7 +28,7 @@ def get_model_spec():
         "min_vram_gb_grad_ckpt": None,
         "min_ram_gb": 16.0,
         "min_disk_gb": 10.0,
-        "expected_hours_per_fold_a100": 7.7,
+        "expected_hours_per_fold_a100": 2.9,
         "requires_kaiko": True,
         "precision": FROZEN["precision"],
         "total_steps": total_steps(FROZEN),
@@ -107,7 +106,7 @@ def run_training(
 
 
 def list_return_artifacts(run_dir, include_latest=False):
-    names = [*milestone_names(FROZEN), *critic_names(FROZEN), "log.jsonl", "non_finite.json"]
+    names = [*milestone_names(FROZEN), "log.jsonl", "non_finite.json"]
     if include_latest:
         names.append("latest.pt")
     return [Path(run_dir) / n for n in names if (Path(run_dir) / n).is_file()]

@@ -6,16 +6,13 @@
 
 The proposed model translates unstained brightfield patches (`tho`) into virtual H&E patches (`he`) using unpaired training data. During training, the discriminator uses a frozen Kaiko ViT-B/8 pathology feature extractor; see [THIRD_PARTY.md](THIRD_PARTY.md) for provenance and license terms.
 
-Each fold runs four stages in a single command (14,000 total steps, exporting 8 EMA generator checkpoints plus `step3_match/critic_002000.pt`):
+Each fold runs three sequential stages in a single command (12,000 total steps, exporting 5 EMA generator checkpoints):
 
 | Stage | Steps | Batch size | Learning rate | Exported EMA checkpoints |
 |---|---|---|---|---|
 | `step1_base` | 5,000 | 16 | `2e-4` | `step1_base/gen_005000.pt` |
 | `step2_start` | 5,000 | 12 | `5e-5` | `step2_start/gen_005000.pt` |
 | `step3_cons` | 2,000 | 12 | `5e-5` | `step3_cons/gen_001000.pt`, `step3_cons/gen_001500.pt`, `step3_cons/gen_002000.pt` |
-| `step3_match` | 2,000 | 12 | `5e-5` | `step3_match/gen_001000.pt`, `step3_match/gen_001500.pt`, `step3_match/gen_002000.pt` (also `step3_match/critic_002000.pt`) |
-
-`step3_match` branches from `step2_start/gen_005000.pt` rather than from `step3_cons`, so both `step3_cons` (`proposed_full`, which stays the control) and `step3_match` (`proposed_match`) use 164,000 crops per domain. It adds a source-conditioned `MatchCritic` trained on pseudo unstained sources rendered from real H&E with known local and global edits (alongside clean and sham controls) plus a pairwise ranking loss on the frozen `step2_start` reference output; generated images never receive an absolute match label, and the generator receives only the ranking loss with the critic frozen. The critic trains from the first step of the stage, but its loss reaches the generator only from step 1,000 and at full weight from step 1,500, because on validation patients it separates wrong sources reliably only after about 1,000 steps. This critic measures structural correspondence between source and output, not verified nuclei or diagnosis.
 
 Shared frozen settings across all four models and all five patient-disjoint folds (`0..4`):
 - Crop size: `384 x 384`, precision: `float32`, seed: `2026 + fold`, augmentation: random D4 (`random_d4`).
@@ -29,7 +26,7 @@ Shared frozen settings across all four models and all five patient-disjoint fold
 - Disk: >= 200 GB free space recommended before downloading data (unpacked 5-fold dataset in `../vhe-data` plus archive headroom, ~10 GiB per repo for `runs/` and `results/`, and one shared `.venv`).
 - Network: needed for package installation, downloading the dataset, and downloading Kaiko ViT-B/8 weights (~343 MB from `huggingface.co` into `weights/kaiko`) on the first run; training runs offline afterward.
 - Power: keep the machine plugged in and disable automatic OS restarts during data unpacking and training.
-- Reference speed: ~7.7 hours/fold on a single 80 GB A100 (extrapolated from a short benchmark at the real batch sizes: 2.22, 1.71, 1.89 and 2.17 s/step for the four stages, peak 71 GB); `verify_env.py` estimates it for your machine.
+- Reference speed: ~6.5 hours/fold on a single 80 GB A100 (extrapolated from a short benchmark at the real batch sizes: 2.22, 1.71 and 1.89 s/step for the three stages, peak 71 GB); `verify_env.py` estimates it for your machine.
 
 ## Setup
 

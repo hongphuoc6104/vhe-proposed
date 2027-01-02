@@ -10,7 +10,6 @@ from model_pkg.checkpoint import (
     all_finite,
     load_generator,
     load_latest,
-    save_critic,
     save_generator,
     save_latest,
     stop_non_finite,
@@ -18,7 +17,7 @@ from model_pkg.checkpoint import (
 )
 from model_pkg.data import make_loader
 from model_pkg.part_trainer import PartTrainer
-from model_pkg.protocol import critic_names, milestone_names, total_steps
+from model_pkg.protocol import milestone_names, total_steps
 from shared.device import empty_cache, peak_memory_gb, reset_peak_memory, seed_all, synchronize
 
 SAVE_EVERY_STEPS = 250
@@ -113,11 +112,7 @@ class FoldRunner:
         seed_all(self.settings["seed"], self.device)
         start = None
         if index > 0:
-            part = self.parts[index]
-            source_name = part["start_from"] if "start_from" in part else self.parts[index - 1]["name"]
-            before = next((p for p in self.parts if p["name"] == source_name), None)
-            if before is None:
-                raise ValueError(f"Unknown start_from stage: {source_name}.")
+            before = self.parts[index - 1]
             start = load_generator(self.run_dir / before["name"] / f"gen_{before['steps']:06d}.pt")
         return PartTrainer(self.settings, self.parts[index], self.device, self.encoder, start)
 
@@ -166,15 +161,12 @@ class FoldRunner:
             print(json.dumps(row), flush=True)
 
     def save(self, index, trainer, export):
-        part = self.parts[index]
-        name = part["name"]
+        name = self.parts[index]["name"]
         state = trainer.state()
         if not all_finite({k: v for k, v in state.items() if k != "rng"}):
             stop_non_finite(self.run_dir, name, trainer.step_count, "weights or optimizer state")
         if export:
             save_generator(self.run_dir / name / f"gen_{trainer.step_count:06d}.pt", trainer)
-            if trainer.critic is not None and trainer.step_count == part["export_steps"][-1]:
-                save_critic(self.run_dir / name / f"critic_{trainer.step_count:06d}.pt", trainer)
         save_latest(
             self.run_dir, {"settings": self.settings, "part": index, "losses": self.losses, "trainer": state}
         )
@@ -183,8 +175,6 @@ class FoldRunner:
         names = [n for n in milestone_names(self.settings) if (self.run_dir / n).is_file()]
         if done == total and len(names) != len(milestone_names(self.settings)):
             raise RuntimeError("Reached total steps but exported generator files are missing.")
-        if done == total and not all((self.run_dir / n).is_file() for n in critic_names(self.settings)):
-            raise RuntimeError("Reached total steps but the exported critic file is missing.")
         return {
             "completed": done == total,
             "final_step": done,
